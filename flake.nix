@@ -15,11 +15,14 @@
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
       nixGLIntel = nixgl.packages.${system}.nixGLIntel;
+      nixVulkanIntel = nixgl.packages.${system}.nixVulkanIntel;
       # winit and glutin dlopen these at run time, and rfd dlopens libdbus for the file chooser.
+      # gpui's wgpu dlopens libvulkan, which nixVulkanIntel does not put on the library path.
       runtimeLibs = with pkgs; [
         dbus
         libGL
         libxkbcommon
+        vulkan-loader
         wayland
       ];
       cargoToml = pkgs.lib.importTOML ./Cargo.toml;
@@ -61,6 +64,7 @@
           jq
           just
           nixGLIntel
+          nixVulkanIntel
           pkg-config
           rust-analyzer
           rustc
@@ -71,7 +75,8 @@
           wl-clipboard
           wtype
         ];
-        buildInputs = runtimeLibs;
+        # gpui's font-kit links fontconfig and freetype.
+        buildInputs = runtimeLibs ++ (with pkgs; [ fontconfig freetype ]);
         # Bake the dlopened libraries into RUNPATH, so builds run outside this shell.
         RUSTFLAGS = "-C link-arg=-Wl,-rpath,${pkgs.lib.makeLibraryPath runtimeLibs}";
         # The binary links Nix glibc, so it needs nixGL to load the host's GL driver.
