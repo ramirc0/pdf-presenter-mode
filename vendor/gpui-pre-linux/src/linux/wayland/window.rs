@@ -300,6 +300,7 @@ impl WaylandSurfaceState {
             toplevel,
             decoration,
             dialog,
+            output: target_output,
         }))
     }
 }
@@ -309,6 +310,8 @@ pub struct WaylandXdgSurfaceState {
     toplevel: xdg_toplevel::XdgToplevel,
     decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
     dialog: Option<XdgDialogV1>,
+    /// The output of the window's `display_id`, which its fullscreen requests name. Added for ppm.
+    output: Option<wl_output::WlOutput>,
 }
 
 pub struct WaylandLayerSurfaceState {
@@ -518,6 +521,8 @@ impl WaylandSurfaceState {
                 toplevel,
                 decoration: _decoration,
                 dialog,
+                // The client owns the output and releases it when it goes.
+                output: _,
             }) => {
                 // drop the dialog before toplevel so compositor can explicitly unapply it's effects
                 if let Some(dialog) = dialog {
@@ -1983,11 +1988,13 @@ impl PlatformWindow for WaylandWindow {
 
     fn toggle_fullscreen(&self) {
         let state = self.borrow();
-        if let Some(toplevel) = state.surface_state.toplevel() {
+        if let WaylandSurfaceState::Xdg(xdg) = &state.surface_state {
             if !state.fullscreen {
-                toplevel.set_fullscreen(None);
+                // gpui releases an output when it goes, and naming a released one is a protocol error.
+                let output = xdg.output.as_ref().filter(|output| output.is_alive());
+                xdg.toplevel.set_fullscreen(output);
             } else {
-                toplevel.unset_fullscreen();
+                xdg.toplevel.unset_fullscreen();
             }
         }
     }
