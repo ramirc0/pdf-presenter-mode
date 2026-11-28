@@ -23,6 +23,7 @@ use filedescriptor::Pipe;
 use gpui_util::ResultExt as _;
 use http_client::Url;
 use smallvec::SmallVec;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use wayland_backend::client::ObjectId;
 use wayland_backend::protocol::WEnum;
 use wayland_client::event_created_child;
@@ -824,7 +825,64 @@ impl WaylandClientStatePtr {
     }
 }
 
+thread_local! {
+    /// The running client, which `set_pointer_hidden` reaches. Added for ppm.
+    static CLIENT: RefCell<Weak<RefCell<WaylandClientState>>> = RefCell::new(Weak::new());
+}
+
+/// Hides the mouse pointer while it is over `window`, or shows it again. Added for ppm.
+///
+/// Returns `false` if `window` is not a window of the running Wayland client,
+/// or if the client is busy, as it is while drawing. Call it from an event handler.
+pub fn set_pointer_hidden(window: &impl HasWindowHandle, hidden: bool) -> bool {
+    let Ok(handle) = window.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::Wayland(handle) = handle.as_raw() else {
+        return false;
+    };
+    let Some(client) = CLIENT.with(|current| current.borrow().upgrade()) else {
+        return false;
+    };
+    let Ok(mut state) = client.try_borrow_mut() else {
+        return false;
+    };
+    let surface = handle.surface.as_ptr();
+    let Some(window) = state
+        .windows
+        .values()
+        .find(|window| window.surface().id().as_ptr().cast() == surface)
+        .cloned()
+    else {
+        return false;
+    };
+    state.set_pointer_hidden(&window, hidden);
+    true
+}
+
 impl WaylandClientState {
+    /// Marks `window` as hiding the pointer, and applies it at once if the pointer is over it.
+    fn set_pointer_hidden(&mut self, window: &WaylandWindowStatePtr, hidden: bool) {
+        window.set_pointer_hidden(hidden);
+        let pointed = self
+            .mouse_focused_window
+            .as_ref()
+            .is_some_and(|focused| focused.ptr_eq(window));
+        if !pointed {
+            return;
+        }
+        if hidden {
+            let Some(wl_pointer) = self.wl_pointer.clone() else {
+                return;
+            };
+            let serial = self.serial_tracker.get(SerialKind::MouseEnter);
+            wl_pointer.set_cursor(serial.as_raw(), None, 0, 0);
+            self.cursor_hidden_window = Some(window.clone());
+        } else {
+            self.restore_cursor_after_hide();
+        }
+    }
+
     fn hide_cursor_until_mouse_moves(&mut self) {
         if self.cursor_hidden_window.is_some() {
             return;
@@ -843,6 +901,14 @@ impl WaylandClientState {
     }
 
     fn restore_cursor_after_hide(&mut self) {
+        // A window that hides the pointer keeps it hidden until the pointer leaves.
+        if self
+            .cursor_hidden_window
+            .as_ref()
+            .is_some_and(|window| window.pointer_hidden())
+        {
+            return;
+        }
         if self.cursor_hidden_window.take().is_none() {
             return;
         }
@@ -1146,6 +1212,7 @@ impl WaylandConnection {
         // From here on, `Drop` removes whatever was registered if a later step fails.
         let client = Self(state);
         let pointer = WaylandClientStatePtr(Rc::downgrade(&client.0));
+        CLIENT.with(|current| *current.borrow_mut() = Rc::downgrade(&client.0));
 
         client.register_source(
             handle.insert_source(frame_ping_source, {
@@ -2387,7 +2454,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
 
                     state.enter_token = None;
                     state.restore_cursor_after_hide();
-                    if let Some(style) = state.cursor_style {
+                    if window.pointer_hidden() {
+                        wl_pointer.set_cursor(serial, None, 0, 0);
+                        state.cursor_hidden_window = Some(window.clone());
+                    } else if let Some(style) = state.cursor_style {
                         if let Some(cursor_shape_device) = &state.cursor_shape_device {
                             cursor_shape_device.set_shape(serial, to_shape(style));
                         } else {

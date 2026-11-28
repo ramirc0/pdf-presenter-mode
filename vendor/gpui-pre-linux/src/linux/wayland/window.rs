@@ -133,6 +133,8 @@ pub struct WaylandWindowState {
     handle: AnyWindowHandle,
     active: bool,
     hovered: bool,
+    /// Whether the pointer hides while over this window. Added for ppm.
+    pointer_hidden: bool,
     redraw_requested: bool,
     presentation: PresentationState,
     pending_frame_callback: Option<wl_callback::WlCallback>,
@@ -642,6 +644,7 @@ impl WaylandWindowState {
             handle,
             active: false,
             hovered: false,
+            pointer_hidden: false,
             redraw_requested: false,
             presentation: PresentationState::Unpresented,
             pending_frame_callback: None,
@@ -938,6 +941,16 @@ impl WaylandWindowStatePtr {
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.state, &other.state)
+    }
+
+    /// Whether the pointer hides while over this window. Added for ppm.
+    pub fn pointer_hidden(&self) -> bool {
+        self.state.borrow().pointer_hidden
+    }
+
+    /// Sets whether the pointer hides while over this window. Added for ppm.
+    pub fn set_pointer_hidden(&self, hidden: bool) {
+        self.state.borrow_mut().pointer_hidden = hidden;
     }
 
     pub fn add_child(&self, child: ObjectId, blocking: bool) {
