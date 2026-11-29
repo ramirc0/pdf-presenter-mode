@@ -2,10 +2,10 @@
 
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, Context, Div, Entity, EventEmitter, FocusHandle,
-    Focusable as _, InteractiveElement, IntoElement, KeyBinding, MouseButton, ParentElement,
-    Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task,
-    Window, WindowBounds, WindowHandle, actions, anchored, deferred, div, point,
-    prelude::FluentBuilder as _, px, size,
+    Focusable as _, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
+    ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, Task, Window, WindowBounds, WindowHandle, actions, anchored, deferred, div,
+    point, prelude::FluentBuilder as _, px, size,
 };
 
 use crate::console::window_options;
@@ -235,7 +235,7 @@ impl StartPage {
     }
 
     /// Opens the desktop's file chooser in the background, so the page keeps drawing.
-    fn choose(&mut self, cx: &mut Context<Self>) {
+    fn pick_file(&mut self, cx: &mut Context<Self>) {
         let folder = self.setup.folder();
         let picked = cx.background_spawn(async move {
             let mut dialog = rfd::FileDialog::new()
@@ -277,12 +277,20 @@ impl StartPage {
         cx.notify();
     }
 
+    /// Sends the window that `menu` places to `spot`.
+    fn choose(&mut self, menu: Menu, spot: Spot, cx: &mut Context<Self>) {
+        match menu {
+            Menu::Audience => self.choose_audience(spot, cx),
+            Menu::Presenter => self.choose_presenter(spot, cx),
+        }
+    }
+
     /// The deck field, Open…, and what the opened deck holds or why it did not open.
     fn deck(&self, cx: &mut Context<Self>) -> Div {
         let open = button(
             "open",
             self.chooser.is_none(),
-            cx.listener(|page, _, _, cx| page.choose(cx)),
+            cx.listener(|page, _, _, cx| page.pick_file(cx)),
         )
         .min_w(px(88.0))
         .child("Open…");
@@ -483,6 +491,8 @@ impl StartPage {
             Menu::Audience => "audience",
             Menu::Presenter => "presenter",
         };
+        let order: Vec<Spot> = choices.iter().map(|(spot, _)| spot.clone()).collect();
+        let now = order.iter().position(|spot| spot == chosen).unwrap_or(0);
         let opener = button(
             id,
             true,
@@ -491,6 +501,16 @@ impl StartPage {
                 cx.notify();
             }),
         )
+        // Up and Down pick the choice before or after, as in a native list.
+        .on_key_down(cx.listener(move |page, event: &KeyDownEvent, _, cx| {
+            let next = match event.keystroke.key.as_str() {
+                "up" => now.saturating_sub(1),
+                "down" => (now + 1).min(order.len() - 1),
+                _ => return,
+            };
+            cx.stop_propagation();
+            page.choose(menu, order[next].clone(), cx);
+        }))
         .debug_selector(move || format!("{id} list"))
         .w_full()
         .justify_between()
@@ -516,9 +536,8 @@ impl StartPage {
                     .hover(|style| style.bg(look::hovered()).text_color(look::strong()))
                     .focus_visible(|style| style.bg(look::hovered()))
                     .child(label)
-                    .on_click(cx.listener(move |page, _, _, cx| match menu {
-                        Menu::Audience => page.choose_audience(spot.clone(), cx),
-                        Menu::Presenter => page.choose_presenter(spot.clone(), cx),
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        page.choose(menu, spot.clone(), cx);
                     }))
             });
         // The list hides the page behind it from the mouse, which closes the list on a press.
@@ -535,8 +554,9 @@ impl StartPage {
             .flex()
             .flex_col()
             .child(opener)
+            // The list hangs from a box below the button: an anchored element starts at its parent.
             .when(self.menu == Some(menu), |drop_down| {
-                drop_down.child(deferred(anchored().child(list)).with_priority(1))
+                drop_down.child(div().child(deferred(anchored().child(list)).with_priority(1)))
             })
     }
 
@@ -792,6 +812,17 @@ mod tests {
         page.read_with(&cx, |page, _| {
             assert_eq!(*page.setup.audience(), Spot::Monitor("eDP-1".into()));
             assert_eq!(*page.setup.presenter(), Spot::Monitor("DP-6".into()));
+        });
+    }
+
+    #[gpui::test]
+    fn down_on_a_list_picks_the_next_choice(cx: &mut TestAppContext) {
+        let (page, mut cx, _) = page(Setup::default(), cx);
+        // From the deck field: Open…, the two screens, Identify, the audience list, the presenter list.
+        cx.simulate_keystrokes("tab tab tab tab tab tab down");
+        page.read_with(&cx, |page, _| {
+            assert_eq!(*page.setup.presenter(), Spot::Monitor("DP-6".into()));
+            assert_eq!(*page.setup.audience(), Spot::Monitor("eDP-1".into()));
         });
     }
 

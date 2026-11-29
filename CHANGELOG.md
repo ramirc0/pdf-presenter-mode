@@ -5,6 +5,10 @@ It follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and ppm use
 
 ## [Unreleased]
 
+### Added
+
+- Up and Down on a focused drop-down list of the start page pick the choice before or after.
+
 ### Changed
 
 - The interface runs on gpui instead of egui, and draws with Vulkan.
