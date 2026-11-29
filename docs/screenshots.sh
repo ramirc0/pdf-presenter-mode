@@ -6,11 +6,12 @@ set -euo pipefail
 ppm=$(realpath "$1")
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
-# eframe saves settings under XDG_DATA_HOME, and ppm keeps its log under XDG_STATE_HOME.
+# ppm saves settings under XDG_DATA_HOME and keeps its log under XDG_STATE_HOME.
 # Keep the user's out of reach.
 export XDG_DATA_HOME=$work/data XDG_STATE_HOME=$work/state
-# egui's clipboard can fall back to X11. Keep ppm off the user's Xwayland.
+# Keep ppm off the user's Xwayland, and gpui's portal and keyring clients off the user's session bus.
 unset DISPLAY
+export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
 
 cleanup() {
   pkill -x -P "$$" ppm 2>/dev/null || true
@@ -35,7 +36,7 @@ start_sway 2 $'output HEADLESS-1 mode 2400x1500 scale 1.5 pos 0 0
 output HEADLESS-2 mode 1920x1080 pos 1600 0
 default_border none'
 swaymsg focus output HEADLESS-1 >/dev/null
-HOME=$work nixGLIntel "$ppm" "$work/talks/tides.pdf" --duration 20 > "$work/ppm.log" 2>&1 &
+HOME=$work nixVulkanIntel "$ppm" "$work/talks/tides.pdf" --duration 20 > "$work/ppm.log" 2>&1 &
 sleep 2
 
 key Right
@@ -56,7 +57,7 @@ key q
 sleep 1
 
 # The start page, with the deck just presented among the recent ones.
-HOME=$work nixGLIntel "$ppm" >> "$work/ppm.log" 2>&1 &
+HOME=$work nixVulkanIntel "$ppm" >> "$work/ppm.log" 2>&1 &
 sleep 2
 # shellcheck disable=SC2088 # ppm expands the ~ itself, as typed.
 press "~/talks/tides.pdf"
