@@ -22,9 +22,12 @@ pub enum Countdown {
     /// This goal, whatever the notes file sets.
     Fixed(Goal),
     /// No countdown, whatever the notes file sets.
-    #[expect(
-        dead_code,
-        reason = "the start page, which the gpui-plain and gpui-kit branches add, sets it"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the start page, which the gpui-plain and gpui-kit branches add, sets it"
+        )
     )]
     Off,
 }
