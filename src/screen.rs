@@ -54,11 +54,6 @@ impl Screen {
         }
     }
 
-    /// Whether this window shows the audience view.
-    pub fn shows_audience(&self, cx: &gpui::App) -> bool {
-        self.stage.read(cx).view_of(self.window) == View::Audience
-    }
-
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(action) = keys::action_for(&event.keystroke) else {
             return;

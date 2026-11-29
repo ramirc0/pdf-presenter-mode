@@ -1,6 +1,9 @@
 //! The interface's colors and text sizes, from egui's dark theme, which ppm used before gpui.
 
-use gpui::{Hsla, Pixels, Rgba, px, rgb};
+use gpui::{App, Hsla, Pixels, Rgba, px, rgb};
+use gpui_component::{Theme, ThemeMode};
+
+use crate::fonts;
 
 /// Ordinary text.
 pub fn text() -> Rgba {
@@ -62,3 +65,20 @@ pub const STATUS_SCALE: f32 = 1.4;
 
 /// The height of a line of text, as a multiple of its size.
 pub const LINE_HEIGHT: f32 = 1.3;
+
+/// The start page's text size: body text, enlarged by 1.4 as egui's page had it.
+pub const PAGE_TEXT: Pixels = px(17.5);
+
+/// Styles gpui-kit's widgets in ppm's look: its dark theme, with square corners, no focus ring,
+/// and ProggyForever at the start page's size.
+pub fn style_kit(cx: &mut App) {
+    Theme::change(ThemeMode::Dark, None, cx);
+    let theme = Theme::global_mut(cx);
+    theme.font_family = fonts::FAMILY.into();
+    theme.font_size = PAGE_TEXT;
+    theme.radius = px(0.0);
+    theme.radius_lg = px(0.0);
+    theme.window_radius = px(0.0);
+    theme.shadow = false;
+    theme.focus_ring = false;
+}

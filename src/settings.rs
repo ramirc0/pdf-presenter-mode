@@ -112,13 +112,6 @@ impl Recent {
     }
 
     /// The decks, newest first.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the start page, which the gpui-plain and gpui-kit branches add, lists them"
-        )
-    )]
     pub fn decks(&self) -> &[PathBuf] {
         &self.0
     }

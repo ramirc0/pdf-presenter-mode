@@ -24,12 +24,17 @@ futures = "0.3"
 gpui = { package = "gpui-pre", version = "=0.3.14" }
 gpui_linux = { package = "gpui-pre-linux", version = "=0.3.14", default-features = false, features = ["wayland"] }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false, features = ["wayland"] }
+# gpui-kit's widgets. Each release pins one gpui-pre snapshot exactly, so the two move together.
+gpui-component = "=0.11.0"
+gpui-kit-assets = "=0.11.0"
 hayro = "0.9"
 # The frame type of gpui's RenderImage. Kept to gpui's minor, so the two are one type.
 image = { version = "0.25", default-features = false }
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 log = "0.4.35"
 raw-window-handle = "0.6"
+# gpui's own file chooser speaks only to the portal. rfd falls back to zenity without one.
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 # gpui names displays only by a hash of their connector, so outputs.rs hashes the same way.

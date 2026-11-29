@@ -8,7 +8,7 @@ use serde::Deserialize;
 use crate::timer::{Goal, Schedule};
 
 /// The speaker notes of a deck, by page.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Notes {
     /// Note text by page index, counting from 0.
     pages: BTreeMap<usize, String>,

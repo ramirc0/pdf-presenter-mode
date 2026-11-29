@@ -12,6 +12,13 @@ It follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and ppm use
 - Settings and recent decks live in `$XDG_DATA_HOME/ppm/settings.json`. Those in eframe's `app.ron` are not read.
 - The audience window keeps the screen awake too, so idle stays off while it covers the presenter.
 - A monitor plugged in or out is seen at once, without the one-second poll.
+- The start page draws with gpui-kit's widgets, in its dark colors.
+- Identify shows the names on overlays, so the start page keeps the keyboard.
+- Enter in a timer field starts the talk, as it does in the deck field.
+
+### Fixed
+
+- The start page's map shows the monitors at their true sizes and places under fractional scaling.
 
 ## [0.1.1] - 2026-11-13
 

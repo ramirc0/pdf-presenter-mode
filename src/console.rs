@@ -13,12 +13,13 @@ use crate::clock::Clock;
 use crate::deck::Deck;
 use crate::launch::{Launch, Projector};
 use crate::monitors::{Monitor, audience_monitor, names_of, next_audience_monitor};
-use crate::outputs::{Outputs, display_uuid};
+use crate::outputs::{Outputs, display_named, name_of};
 use crate::screen::Screen;
 use crate::settings::Saved;
-use crate::stage::{self, OpenUrl, SettingsChanged, Stage};
+use crate::stage::{self, OpenUrl, SettingsChanged, Stage, View};
 use crate::talk::{Action, Outcome};
 use crate::watch;
+use gpui_component::Root;
 
 /// How often to look for a changed deck or notes file.
 const RELOAD_POLL: Duration = Duration::from_secs(1);
@@ -46,10 +47,10 @@ pub struct Console {
     saved: Saved,
     /// Where `saved` goes, if ppm has somewhere to keep it.
     saved_at: Option<PathBuf>,
-    presenter: Option<WindowHandle<Screen>>,
+    presenter: Option<WindowHandle<Root>>,
     /// The monitor the presenter was last put fullscreen on, or `None` while its monitor is missing.
     presenter_on: Option<String>,
-    audience: Option<WindowHandle<Screen>>,
+    audience: Option<WindowHandle<Root>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -290,23 +291,6 @@ impl Console {
         self.checked = names;
     }
 
-    /// gpui's display for the monitor called `name`, matched by the hash gpui reports.
-    fn display_named(name: &str, cx: &App) -> Option<Rc<dyn PlatformDisplay>> {
-        let uuid = display_uuid(name);
-        cx.displays()
-            .into_iter()
-            .find(|display| display.uuid().ok() == Some(uuid))
-    }
-
-    /// The name of the monitor behind gpui's `display`.
-    fn name_of(&self, display: &dyn PlatformDisplay) -> Option<String> {
-        let uuid = display.uuid().ok()?;
-        self.monitors
-            .iter()
-            .find(|monitor| display_uuid(&monitor.name) == uuid)
-            .map(|monitor| monitor.name.clone())
-    }
-
     /// Opens the presenter window: fullscreen on its monitor if one was asked for and is there,
     /// else as a normal window.
     fn open_presenter(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
@@ -314,7 +298,7 @@ impl Console {
             .placement
             .presenter
             .as_deref()
-            .and_then(|name| Self::display_named(name, cx));
+            .and_then(|name| display_named(name, cx));
         let bounds = match &display {
             Some(display) => WindowBounds::Fullscreen(display.bounds()),
             None => WindowBounds::Windowed(Bounds::centered(
@@ -328,20 +312,21 @@ impl Console {
         let console = cx.entity().downgrade();
         let (stage, clock) = (self.stage.clone(), self.clock.clone());
         let handle = cx.open_window(options, move |window, cx| {
-            cx.new(|cx| {
+            let screen = cx.new(|cx| {
                 cx.observe_window_display(window, {
                     let console = console.clone();
                     move |_, window, cx| {
                         let display = window.display(cx);
                         let _ = console.update(cx, |console, _| {
                             console.placement.presenter_at =
-                                display.and_then(|display| console.name_of(&*display));
+                                display.and_then(|display| name_of(&*display, &console.monitors));
                         });
                     }
                 })
                 .detach();
                 Screen::new(stage::Window::Main, stage, console, clock, window, cx)
-            })
+            });
+            cx.new(|cx| Root::new(screen, window, cx))
         })?;
         if let Some(old) = self.presenter.replace(handle) {
             close(old, cx);
@@ -385,7 +370,7 @@ impl Console {
         };
         let display = match self.placement.projector {
             Projector::Windowed => None,
-            Projector::Monitor { .. } => match Self::display_named(&place, cx) {
+            Projector::Monitor { .. } => match display_named(&place, cx) {
                 Some(display) => Some(display),
                 None => {
                     log::warn!("gpui has no display for {place} yet");
@@ -403,7 +388,9 @@ impl Console {
         let console = cx.entity().downgrade();
         let (stage, clock) = (self.stage.clone(), self.clock.clone());
         let opened = cx.open_window(options, move |window, cx| {
-            cx.new(|cx| Screen::new(stage::Window::Projector, stage, console, clock, window, cx))
+            let screen = cx
+                .new(|cx| Screen::new(stage::Window::Projector, stage, console, clock, window, cx));
+            cx.new(|cx| Root::new(screen, window, cx))
         });
         match opened {
             Ok(handle) => {
@@ -423,18 +410,16 @@ impl Console {
     /// laser points there. Runs once the current event is done, since the window that dispatches
     /// it cannot be updated through its handle.
     fn hide_pointers(&mut self, cx: &mut Context<Self>) {
-        let windows: Vec<WindowHandle<Screen>> = self
-            .presenter
-            .iter()
-            .chain(&self.audience)
-            .copied()
-            .collect();
+        let presenter = self.presenter.map(|handle| (handle, stage::Window::Main));
+        let audience = self
+            .audience
+            .map(|handle| (handle, stage::Window::Projector));
         let stage = self.stage.clone();
         cx.defer(move |cx| {
-            let aiming = stage.read(cx).laser().is_some();
-            for handle in windows {
-                let _ = handle.update(cx, |screen, window, cx| {
-                    let hidden = aiming || screen.shows_audience(cx);
+            for (handle, role) in presenter.into_iter().chain(audience) {
+                let stage = stage.read(cx);
+                let hidden = stage.laser().is_some() || stage.view_of(role) == View::Audience;
+                let _ = handle.update(cx, |_, window, _| {
                     gpui_linux::set_pointer_hidden(&*window, hidden);
                 });
             }
@@ -460,7 +445,7 @@ impl Console {
 }
 
 /// The options of a window titled `title`, at `bounds`, on `display` if it has one.
-fn window_options(
+pub fn window_options(
     title: &'static str,
     bounds: WindowBounds,
     display: Option<&Rc<dyn PlatformDisplay>>,
@@ -481,7 +466,7 @@ fn window_options(
 
 /// Closes `handle` once the current event is done. The window that dispatches an event is out
 /// of the app's window list until then, so updating it through its handle fails.
-fn close(handle: WindowHandle<Screen>, cx: &mut App) {
+fn close(handle: WindowHandle<Root>, cx: &mut App) {
     cx.defer(move |cx| {
         let _ = handle.update(cx, |_, window, _| window.remove_window());
     });
