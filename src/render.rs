@@ -2,10 +2,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
 
+use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use gpui::{App, Bounds, Pixels, RenderImage, point, px, size};
+use gpui::{App, Bounds, Pixels, RenderImage, Task, point, px, size};
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_syntax::Pdf;
@@ -82,29 +82,24 @@ pub type Rendered = (Target, Arc<RenderImage>);
 
 /// The render worker of one deck, and the renders the windows want from it.
 pub struct Renderer {
-    requests: Sender<Vec<Target>>,
+    requests: UnboundedSender<Vec<Target>>,
     wanted: Vec<Target>,
     images: HashMap<Target, Arc<RenderImage>>,
+    /// The worker, which stops when the renderer is dropped.
+    _worker: Task<()>,
 }
 
 impl Renderer {
-    /// Starts a worker that renders pages of `pdf`. Its renders come out of the receiver,
-    /// to hand to [`Renderer::receive`]. It stops when the renderer is dropped.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the operating system cannot start a thread.
-    pub fn new(pdf: Arc<Pdf>) -> (Self, UnboundedReceiver<Rendered>) {
-        let (requests, jobs) = mpsc::channel();
+    /// Starts a worker on gpui's background threads that renders pages of `pdf`.
+    /// Its renders come out of the receiver, to hand to [`Renderer::receive`].
+    pub fn new(pdf: Arc<Pdf>, cx: &App) -> (Self, UnboundedReceiver<Rendered>) {
+        let (requests, jobs) = unbounded();
         let (done, results) = unbounded();
-        std::thread::Builder::new()
-            .name("render".into())
-            .spawn(move || work(&pdf, &jobs, &done))
-            .expect("cannot start the render thread");
         let renderer = Self {
             requests,
             wanted: Vec::new(),
             images: HashMap::new(),
+            _worker: cx.background_executor().spawn(work(pdf, jobs, done)),
         };
         (renderer, results)
     }
@@ -123,7 +118,7 @@ impl Renderer {
             .collect();
         self.wanted = wanted;
         // The worker only stops when this renderer is dropped.
-        let _ = self.requests.send(missing);
+        let _ = self.requests.unbounded_send(missing);
         true
     }
 
@@ -179,29 +174,31 @@ impl Renderer {
 }
 
 /// The worker loop: always serve the newest request, most urgent target first.
-fn work(pdf: &Pdf, jobs: &Receiver<Vec<Target>>, done: &UnboundedSender<Rendered>) {
-    let pages = pdf.pages();
-    let mut painter = Painter::new();
-    let mut queue = VecDeque::new();
-    loop {
-        if queue.is_empty() {
-            match jobs.recv() {
-                Ok(job) => queue = VecDeque::from(job),
-                Err(_) => return,
+async fn work(
+    pdf: Arc<Pdf>,
+    mut jobs: UnboundedReceiver<Vec<Target>>,
+    done: UnboundedSender<Rendered>,
+) {
+    while let Some(job) = jobs.next().await {
+        // hayro's caches are not Send, and this task can move between threads at an await,
+        // so they last for one batch of renders, between awaits.
+        let pages = pdf.pages();
+        let mut painter = Painter::new();
+        let mut queue = VecDeque::from(job);
+        loop {
+            while let Ok(job) = jobs.try_recv() {
+                queue = VecDeque::from(job);
             }
-        }
-        while let Ok(job) = jobs.try_recv() {
-            queue = VecDeque::from(job);
-        }
-        let Some(target) = queue.pop_front() else {
-            continue;
-        };
-        let Some(page) = pages.get(target.page) else {
-            continue;
-        };
-        let image = bgra(painter.paint(page, target), target);
-        if done.unbounded_send((target, image)).is_err() {
-            return;
+            let Some(target) = queue.pop_front() else {
+                break;
+            };
+            let Some(page) = pages.get(target.page) else {
+                continue;
+            };
+            let image = bgra(painter.paint(page, target), target);
+            if done.unbounded_send((target, image)).is_err() {
+                return;
+            }
         }
     }
 }

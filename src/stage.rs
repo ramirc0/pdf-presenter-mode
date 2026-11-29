@@ -397,7 +397,7 @@ impl Stage {
 
 /// Starts a renderer for `pdf`, whose renders reach the stage while its count is `generation`.
 fn start_renderer(pdf: Arc<Pdf>, generation: u64, cx: &mut Context<Stage>) -> Renderer {
-    let (renderer, mut results) = Renderer::new(pdf);
+    let (renderer, mut results) = Renderer::new(pdf, cx);
     cx.spawn(async move |this, cx| {
         while let Some(rendered) = results.next().await {
             let delivered = this.update(cx, |stage, cx| {
@@ -458,7 +458,290 @@ fn plan<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use futures::channel::mpsc::UnboundedSender;
+    use gpui::{AppContext as _, Entity, TestAppContext};
+
     use super::*;
+
+    fn fixture_deck() -> Deck {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/basic.pdf");
+        Deck::open(&path, None).unwrap()
+    }
+
+    /// A stage on the fixture deck, and the ends that feed it reloads, as the watch does.
+    struct Fixture {
+        stage: Entity<Stage>,
+        reload: std::sync::mpsc::Sender<anyhow::Result<Deck>>,
+        wake: UnboundedSender<()>,
+    }
+
+    fn fixture(cx: &mut TestAppContext) -> Fixture {
+        let (reload, reloads) = std::sync::mpsc::channel();
+        let (wake, woken) = futures::channel::mpsc::unbounded();
+        let stage =
+            cx.new(|cx| Stage::new(fixture_deck(), Settings::default(), reloads, woken, cx));
+        Fixture {
+            stage,
+            reload,
+            wake,
+        }
+    }
+
+    impl Fixture {
+        fn act(&self, action: Action, cx: &mut TestAppContext) {
+            self.stage.update(cx, |stage, cx| {
+                stage.apply(action, cx);
+            });
+        }
+
+        fn aim(&self, at: Option<Point<f32>>, cx: &mut TestAppContext) {
+            self.stage.update(cx, |stage, cx| stage.aim(at, cx));
+        }
+
+        /// Draws a line from `from` to `to` on the current slide, as a drag does.
+        fn drag(&self, from: Point<f32>, to: Point<f32>, cx: &mut TestAppContext) {
+            self.stage.update(cx, |stage, cx| {
+                stage.start_stroke(from, cx);
+                stage.extend_stroke(to, cx);
+                stage.end_stroke();
+            });
+        }
+
+        fn reload(&self, deck: anyhow::Result<Deck>, cx: &mut TestAppContext) {
+            self.reload.send(deck).unwrap();
+            self.wake.unbounded_send(()).unwrap();
+            cx.run_until_parked();
+        }
+
+        fn laser(&self, cx: &mut TestAppContext) -> Option<Point<f32>> {
+            self.stage.read_with(cx, |stage, _| stage.laser())
+        }
+
+        /// The ink on `page`, as lists of points.
+        fn ink(&self, page: usize, cx: &mut TestAppContext) -> Vec<Vec<Point<f32>>> {
+            self.stage.read_with(cx, |stage, _| {
+                stage
+                    .ink_on(page)
+                    .map(|stroke| stroke.points.clone())
+                    .collect()
+            })
+        }
+
+        fn warnings(&self, cx: &mut TestAppContext) -> Vec<String> {
+            self.stage.read_with(cx, |stage, _| stage.warnings())
+        }
+    }
+
+    const ON: Point<f32> = Point { x: 0.3, y: 0.4 };
+    const TO: Point<f32> = Point { x: 0.6, y: 0.5 };
+
+    #[gpui::test]
+    fn the_laser_starts_off(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        fixture.aim(Some(ON), cx);
+        assert_eq!(fixture.laser(cx), None);
+    }
+
+    #[gpui::test]
+    fn the_dot_follows_the_mouse_and_goes_when_it_leaves(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        fixture.act(Action::Laser, cx);
+        fixture.aim(Some(ON), cx);
+        assert_eq!(fixture.laser(cx), Some(ON));
+        fixture.aim(None, cx);
+        assert_eq!(fixture.laser(cx), None);
+    }
+
+    #[gpui::test]
+    fn turning_the_laser_off_hides_the_dot_at_once(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        fixture.act(Action::Laser, cx);
+        fixture.aim(Some(ON), cx);
+        fixture.act(Action::Laser, cx);
+        assert_eq!(fixture.laser(cx), None);
+    }
+
+    #[gpui::test]
+    fn the_overview_hides_the_dot(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        fixture.act(Action::Laser, cx);
+        fixture.aim(Some(ON), cx);
+        fixture.act(Action::Overview, cx);
+        assert_eq!(fixture.laser(cx), None);
+        fixture.aim(Some(TO), cx);
+        assert_eq!(fixture.laser(cx), None);
+    }
+
+    #[gpui::test]
+    fn a_drag_draws_ink_on_its_slide(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        fixture.act(Action::Laser, cx);
+        fixture.drag(ON, TO, cx);
+        assert_eq!(fixture.ink(0, cx), [vec![ON, TO]]);
+    }
+
+    #[gpui::test]
+    fn a_drag_draws_nothing_with_the_laser_off(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        fixture.drag(ON, TO, cx);
+        assert!(fixture.ink(0, cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_move_without_a_press_on_the_slide_draws_nothing(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        fixture.act(Action::Laser, cx);
+        fixture
+            .stage
+            .update(cx, |stage, cx| stage.extend_stroke(TO, cx));
+        assert!(fixture.ink(0, cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_held_button_adds_no_points(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        fixture.act(Action::Laser, cx);
+        fixture.stage.update(cx, |stage, cx| {
+            stage.start_stroke(ON, cx);
+            stage.extend_stroke(TO, cx);
+            stage.extend_stroke(TO, cx);
+        });
+        assert_eq!(fixture.ink(0, cx), [vec![ON, TO]]);
+    }
+
+    #[gpui::test]
+    fn the_ink_stays_with_its_slide(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        fixture.act(Action::Laser, cx);
+        fixture.drag(ON, TO, cx);
+        fixture.act(Action::Next, cx);
+        assert!(fixture.ink(1, cx).is_empty());
+        assert_eq!(fixture.ink(0, cx).len(), 1);
+    }
+
+    #[gpui::test]
+    fn alt_e_erases_the_ink_on_the_current_slide_only(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        fixture.act(Action::Laser, cx);
+        fixture.drag(ON, TO, cx);
+        fixture.act(Action::Next, cx);
+        fixture.drag(ON, TO, cx);
+        fixture.act(Action::Erase, cx);
+        assert!(fixture.ink(1, cx).is_empty());
+        assert_eq!(fixture.ink(0, cx).len(), 1);
+    }
+
+    #[gpui::test]
+    fn a_reload_erases_the_ink(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        fixture.act(Action::Laser, cx);
+        fixture.drag(ON, TO, cx);
+        fixture.reload(Ok(fixture_deck()), cx);
+        assert!(fixture.ink(0, cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_failed_reload_warns_until_a_reload_works(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        fixture.reload(Err(anyhow::anyhow!("talk.pdf is incomplete")), cx);
+        let warnings = fixture.warnings(cx);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].starts_with("Not reloaded: talk.pdf is incomplete. Still showing"),
+            "{warnings:?}"
+        );
+        fixture.reload(Ok(fixture_deck()), cx);
+        assert!(fixture.warnings(cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_reload_with_broken_notes_keeps_the_notes_it_had(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        let mut broken = fixture_deck();
+        broken.notes = Notes::default();
+        broken.ignored_notes = Some("cannot parse talk.pdfpc".into());
+        fixture.reload(Ok(broken), cx);
+        assert_eq!(
+            fixture.warnings(cx),
+            ["Notes ignored: cannot parse talk.pdfpc."]
+        );
+        fixture.stage.read_with(cx, |stage, _| {
+            assert_eq!(stage.notes().on_page(0), Some("Sidecar note."));
+        });
+        fixture.reload(Ok(fixture_deck()), cx);
+        assert!(fixture.warnings(cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn missing_monitors_warn_last(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        fixture.reload(Err(anyhow::anyhow!("broken")), cx);
+        let missing =
+            String::from("Monitor DP-6 is not connected, so there is no audience window.");
+        fixture.stage.update(cx, |stage, cx| {
+            stage.set_monitors(vec![missing.clone()], None, cx);
+        });
+        let warnings = fixture.warnings(cx);
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(warnings[1], missing);
+    }
+
+    #[gpui::test]
+    fn with_the_projector_closed_a_swap_waits(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        fixture.act(Action::Swap, cx);
+        let view = |cx: &mut TestAppContext| {
+            fixture
+                .stage
+                .read_with(cx, |stage, _| stage.view_of(Window::Main))
+        };
+        assert_eq!(view(cx), View::Presenter);
+        fixture
+            .stage
+            .update(cx, |stage, cx| stage.set_projector_open(true, cx));
+        assert_eq!(view(cx), View::Audience);
+    }
+
+    #[gpui::test]
+    fn preferences_are_saved_after_a_key_and_after_a_drag(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        let saved = Rc::new(Cell::new(0));
+        let _subscription = cx.update({
+            let saved = saved.clone();
+            |cx| {
+                cx.subscribe(&fixture.stage, move |_, _: &SettingsChanged, _| {
+                    saved.set(saved.get() + 1);
+                })
+            }
+        });
+        fixture.act(Action::Layout, cx);
+        assert_eq!(saved.get(), 1);
+        fixture.stage.update(cx, |stage, cx| {
+            stage.resize(Seam::Columns, 0.95, cx);
+            stage.resize(Seam::Columns, 0.5, cx);
+        });
+        assert_eq!(saved.get(), 1, "a drag saves when it ends");
+        fixture.stage.update(cx, |stage, cx| stage.settle(cx));
+        assert_eq!(saved.get(), 2);
+        fixture.act(Action::Next, cx);
+        assert_eq!(saved.get(), 2, "a slide change is not a preference");
+    }
+
+    #[gpui::test]
+    fn a_seam_stays_within_a_tenth_of_either_edge(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        fixture.stage.update(cx, |stage, cx| {
+            stage.resize(Seam::Rows, 0.99, cx);
+            stage.resize(Seam::Columns, 0.0, cx);
+        });
+        fixture.stage.read_with(cx, |stage, _| {
+            let splits = stage.talk().settings().splits();
+            assert_eq!((splits.columns, splits.rows), (0.1, 0.9));
+        });
+    }
 
     fn at(page: usize, width: u16) -> Target {
         Target {
