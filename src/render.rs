@@ -4,7 +4,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use eframe::egui;
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use gpui::{App, Bounds, Pixels, RenderImage, point, px, size};
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_syntax::Pdf;
@@ -15,7 +16,6 @@ use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, Tar
 use hayro::{RenderCache, RenderSettings, render_into};
 
 use crate::deck::PageSize;
-use crate::stage::Repaint;
 
 /// A page at an exact size in physical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -31,144 +31,155 @@ pub struct Target {
 /// Where a page goes on screen, and the render that fills that spot 1:1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Placement {
-    /// The page's rect in points. Its corners sit on physical pixel boundaries.
-    pub rect: egui::Rect,
+    /// The page's rect in logical pixels. Its corners sit on physical pixel boundaries.
+    pub rect: Bounds<Pixels>,
     /// The render to draw in `rect`.
     pub target: Target,
 }
 
-/// Fits page `index` of size `page` inside `area`, centered, on whole physical pixels.
+/// Fits page `index` of size `page` inside `area`, centered, on whole physical pixels,
+/// for a window with `scale` physical pixels per logical pixel.
 ///
 /// Returns `None` when the page or the area has no size.
-pub fn place(
-    index: usize,
-    page: PageSize,
-    area: egui::Rect,
-    pixels_per_point: f32,
-) -> Option<Placement> {
-    let area_px = area.size() * pixels_per_point;
-    if page.width <= 0.0 || page.height <= 0.0 || area_px.x < 1.0 || area_px.y < 1.0 {
+pub fn place(index: usize, page: PageSize, area: Bounds<Pixels>, scale: f32) -> Option<Placement> {
+    let corner = (
+        f32::from(area.origin.x) * scale,
+        f32::from(area.origin.y) * scale,
+    );
+    let room = (
+        f32::from(area.size.width) * scale,
+        f32::from(area.size.height) * scale,
+    );
+    if page.width <= 0.0 || page.height <= 0.0 || room.0 < 1.0 || room.1 < 1.0 {
         return None;
     }
-    let scale = (area_px.x / page.width).min(area_px.y / page.height);
+    let fit = (room.0 / page.width).min(room.1 / page.height);
     // The tolerance keeps float error from costing an exact fit a pixel row.
-    let size_px = (egui::vec2(page.width, page.height) * scale + egui::Vec2::splat(0.01))
-        .floor()
-        .min(area_px.floor())
-        .clamp(
-            egui::Vec2::splat(1.0),
-            egui::Vec2::splat(f32::from(u16::MAX)),
-        );
-    let min_px = (area.min.to_vec2() * pixels_per_point + (area_px - size_px) / 2.0).round();
+    let pixels = |points: f32, room: f32| {
+        (points * fit + 0.01)
+            .floor()
+            .min(room.floor())
+            .clamp(1.0, f32::from(u16::MAX))
+    };
+    let (width, height) = (pixels(page.width, room.0), pixels(page.height, room.1));
+    let left = (corner.0 + (room.0 - width) / 2.0).round();
+    let top = (corner.1 + (room.1 - height) / 2.0).round();
     Some(Placement {
-        rect: egui::Rect::from_min_size(
-            (min_px / pixels_per_point).to_pos2(),
-            size_px / pixels_per_point,
+        rect: Bounds::new(
+            point(px(left / scale), px(top / scale)),
+            size(px(width / scale), px(height / scale)),
         ),
         target: Target {
             page: index,
-            width: size_px.x as u16,
-            height: size_px.y as u16,
+            width: width as u16,
+            height: height as u16,
         },
     })
 }
 
-/// A finished render on its way to the GUI thread.
-struct Rendered {
-    target: Target,
-    image: egui::ColorImage,
-}
+/// A finished render, on its way from the worker.
+pub type Rendered = (Target, Arc<RenderImage>);
 
-/// Renders pages on a worker thread and keeps the textures still in use.
+/// The render worker of one deck, and the renders the windows want from it.
 pub struct Renderer {
-    ctx: egui::Context,
     requests: Sender<Vec<Target>>,
-    results: Receiver<Rendered>,
     wanted: Vec<Target>,
-    textures: HashMap<Target, egui::TextureHandle>,
+    images: HashMap<Target, Arc<RenderImage>>,
 }
 
 impl Renderer {
-    /// Starts a worker that renders pages of `pdf` and calls `repaint` after each one.
-    /// Textures go to `ctx`.
+    /// Starts a worker that renders pages of `pdf`. Its renders come out of the receiver,
+    /// to hand to [`Renderer::receive`]. It stops when the renderer is dropped.
     ///
     /// # Panics
     ///
     /// Panics if the operating system cannot start a thread.
-    pub fn new(ctx: egui::Context, pdf: Arc<Pdf>, repaint: Repaint) -> Self {
+    pub fn new(pdf: Arc<Pdf>) -> (Self, UnboundedReceiver<Rendered>) {
         let (requests, jobs) = mpsc::channel();
-        let (done, results) = mpsc::channel();
+        let (done, results) = unbounded();
         std::thread::Builder::new()
             .name("render".into())
-            .spawn(move || work(&pdf, &jobs, &done, &*repaint))
+            .spawn(move || work(&pdf, &jobs, &done))
             .expect("cannot start the render thread");
-        Self {
-            ctx,
+        let renderer = Self {
             requests,
-            results,
             wanted: Vec::new(),
-            textures: HashMap::new(),
-        }
+            images: HashMap::new(),
+        };
+        (renderer, results)
     }
 
     /// Asks for `wanted`, most urgent first. This replaces the previous request,
     /// so the worker drops targets that are no longer wanted.
-    pub fn request(&mut self, wanted: Vec<Target>) {
-        self.receive();
+    /// Returns whether the request changed, so that renders no longer wanted can go.
+    pub fn request(&mut self, wanted: Vec<Target>) -> bool {
         if wanted == self.wanted {
-            return;
+            return false;
         }
         let missing = wanted
             .iter()
             .copied()
-            .filter(|target| !self.textures.contains_key(target))
+            .filter(|target| !self.images.contains_key(target))
             .collect();
         self.wanted = wanted;
-        self.evict();
         // The worker only stops when this renderer is dropped.
         let _ = self.requests.send(missing);
+        true
     }
 
-    /// The texture for `target`. While it renders, an older render of the same page stands in.
-    pub fn texture(&self, target: Target) -> Option<&egui::TextureHandle> {
-        self.textures.get(&target).or_else(|| {
-            self.textures
-                .iter()
-                .find(|(other, _)| other.page == target.page)
-                .map(|(_, texture)| texture)
-        })
-    }
-
-    fn receive(&mut self) {
-        while let Ok(Rendered { target, image }) = self.results.try_recv() {
-            if self.wanted.contains(&target) {
-                let name = format!("page {} at {}x{}", target.page, target.width, target.height);
-                let texture = self
-                    .ctx
-                    .load_texture(name, image, egui::TextureOptions::NEAREST);
-                self.textures.insert(target, texture);
-            }
+    /// Keeps a finished render if it is still wanted.
+    pub fn receive(&mut self, (target, image): Rendered) {
+        if self.wanted.contains(&target) {
+            self.images.insert(target, image);
         }
-        self.evict();
     }
 
-    /// Keeps wanted textures, plus stand-ins for wanted pages that are not ready yet.
-    fn evict(&mut self) {
+    /// The render for `target`. While it renders, a render of the same page at another size stands in.
+    pub fn image(&self, target: Target) -> Option<Arc<RenderImage>> {
+        self.images
+            .get(&target)
+            .or_else(|| {
+                self.images
+                    .iter()
+                    .find(|(other, _)| other.page == target.page)
+                    .map(|(_, image)| image)
+            })
+            .cloned()
+    }
+
+    /// Drops the renders no longer wanted, keeping a stand-in for each wanted page that is not ready.
+    /// Call it outside any window's update: gpui frees a texture only in the windows not being updated.
+    pub fn evict(&mut self, cx: &mut App) {
         let wanted = &self.wanted;
         let ready: Vec<usize> = wanted
             .iter()
-            .filter(|target| self.textures.contains_key(target))
+            .filter(|target| self.images.contains_key(target))
             .map(|target| target.page)
             .collect();
-        self.textures.retain(|target, _| {
-            wanted.contains(target)
-                || (wanted.iter().any(|w| w.page == target.page) && !ready.contains(&target.page))
+        let mut gone = Vec::new();
+        self.images.retain(|target, image| {
+            let keep = wanted.contains(target)
+                || (wanted.iter().any(|w| w.page == target.page) && !ready.contains(&target.page));
+            if !keep {
+                gone.push(image.clone());
+            }
+            keep
         });
+        for image in gone {
+            cx.drop_image(image, None);
+        }
+    }
+
+    /// Frees every render's texture, for a renderer that is done.
+    pub fn release(self, cx: &mut App) {
+        for image in self.images.into_values() {
+            cx.drop_image(image, None);
+        }
     }
 }
 
 /// The worker loop: always serve the newest request, most urgent target first.
-fn work(pdf: &Pdf, jobs: &Receiver<Vec<Target>>, done: &Sender<Rendered>, repaint: &dyn Fn()) {
+fn work(pdf: &Pdf, jobs: &Receiver<Vec<Target>>, done: &UnboundedSender<Rendered>) {
     let pages = pdf.pages();
     let mut painter = Painter::new();
     let mut queue = VecDeque::new();
@@ -188,12 +199,22 @@ fn work(pdf: &Pdf, jobs: &Receiver<Vec<Target>>, done: &Sender<Rendered>, repain
         let Some(page) = pages.get(target.page) else {
             continue;
         };
-        let image = painter.paint(page, target);
-        if done.send(Rendered { target, image }).is_err() {
+        let image = bgra(painter.paint(page, target), target);
+        if done.unbounded_send((target, image)).is_err() {
             return;
         }
-        repaint();
     }
+}
+
+/// Swaps hayro's RGBA, opaque after the white clear, into the BGRA of gpui's `RenderImage`.
+fn bgra(mut rgba: Vec<u8>, target: Target) -> Arc<RenderImage> {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let buffer =
+        image::RgbaImage::from_raw(u32::from(target.width), u32::from(target.height), rgba)
+            .expect("the render has the target's size");
+    Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]))
 }
 
 /// hayro's caches and buffers, reused across pages of one document.
@@ -218,8 +239,8 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// Renders `page` to fill `target` exactly, composited onto white.
-    fn paint(&mut self, page: &'a Page<'a>, target: Target) -> egui::ColorImage {
+    /// Renders `page` to fill `target` exactly, composited onto white. Returns RGBA bytes.
+    fn paint(&mut self, page: &'a Page<'a>, target: Target) -> Vec<u8> {
         let (width, height) = page.render_dimensions();
         let transform = Affine::scale_non_uniform(
             f64::from(target.width) / f64::from(width),
@@ -245,10 +266,7 @@ impl<'a> Painter<'a> {
                 ..Default::default()
             },
         );
-        egui::ColorImage::from_rgba_premultiplied(
-            [usize::from(target.width), usize::from(target.height)],
-            self.pixmap.data_as_u8_slice(),
-        )
+        self.pixmap.data_as_u8_slice().to_vec()
     }
 }
 
@@ -263,33 +281,49 @@ mod tests {
 
     #[test]
     fn placement_snaps_to_physical_pixels() {
-        let area = egui::Rect::from_min_size(egui::pos2(10.3, 20.7), egui::vec2(1000.0, 700.0));
-        for ppp in [1.0, 1.25, 1.5, 5.0 / 3.0, 2.0] {
-            let placed = place(0, page(841.89, 473.563), area, ppp).unwrap();
-            let min = placed.rect.min.to_vec2() * ppp;
-            let size = placed.rect.size() * ppp;
+        let area = Bounds::new(point(px(10.3), px(20.7)), size(px(1000.0), px(700.0)));
+        for scale in [1.0, 1.25, 1.5, 5.0 / 3.0, 2.0] {
+            let placed = place(0, page(841.89, 473.563), area, scale).unwrap();
+            let corner = [
+                f32::from(placed.rect.origin.x) * scale,
+                f32::from(placed.rect.origin.y) * scale,
+            ];
+            for c in corner {
+                assert!(
+                    (c - c.round()).abs() < 1e-3,
+                    "scale {scale}: corner {corner:?}"
+                );
+            }
+            let width = f32::from(placed.rect.size.width) * scale;
+            let height = f32::from(placed.rect.size.height) * scale;
             assert!(
-                (min - min.round()).length() < 1e-3,
-                "ppp {ppp}: min {min:?}"
+                (width - f32::from(placed.target.width)).abs() < 1e-3,
+                "scale {scale}"
             );
             assert!(
-                (size.x - f32::from(placed.target.width)).abs() < 1e-3,
-                "ppp {ppp}"
+                (height - f32::from(placed.target.height)).abs() < 1e-3,
+                "scale {scale}"
+            );
+            let slack = px(1.0 / scale);
+            assert!(
+                placed.rect.origin.x >= area.origin.x - slack,
+                "scale {scale}"
             );
             assert!(
-                (size.y - f32::from(placed.target.height)).abs() < 1e-3,
-                "ppp {ppp}"
+                placed.rect.origin.y >= area.origin.y - slack,
+                "scale {scale}"
             );
+            assert!(placed.rect.right() <= area.right() + slack, "scale {scale}");
             assert!(
-                area.expand(1.0 / ppp).contains_rect(placed.rect),
-                "ppp {ppp}"
+                placed.rect.bottom() <= area.bottom() + slack,
+                "scale {scale}"
             );
         }
     }
 
     #[test]
     fn placement_keeps_the_aspect_ratio_and_centers() {
-        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1200.0));
+        let area = Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1200.0)));
         let placed = place(3, page(841.89, 473.563), area, 1.0).unwrap();
         assert_eq!(
             placed.target,
@@ -299,15 +333,15 @@ mod tests {
                 height: 1080
             }
         );
-        assert_eq!(placed.rect.min, egui::pos2(0.0, 60.0));
+        assert_eq!(placed.rect.origin, point(px(0.0), px(60.0)));
     }
 
     #[test]
     fn placement_needs_a_size() {
-        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(0.0, 100.0));
-        assert!(place(0, page(10.0, 10.0), area, 1.0).is_none());
-        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
-        assert!(place(0, page(0.0, 10.0), area, 1.0).is_none());
+        let flat = Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(100.0)));
+        assert!(place(0, page(10.0, 10.0), flat, 1.0).is_none());
+        let square = Bounds::new(point(px(0.0), px(0.0)), size(px(100.0), px(100.0)));
+        assert!(place(0, page(0.0, 10.0), square, 1.0).is_none());
     }
 
     #[test]
@@ -322,19 +356,29 @@ mod tests {
                 width: 320,
                 height: 180,
             };
-            let image = painter.paint(page, target);
-            assert_eq!(image.size, [320, 180]);
-            let first = image.pixels[0];
+            let rgba = painter.paint(page, target);
+            assert_eq!(rgba.len(), 320 * 180 * 4);
+            let pixels = rgba.as_chunks::<4>().0;
             assert!(
-                image.pixels.iter().any(|&p| p != first),
+                pixels.iter().any(|p| *p != pixels[0]),
                 "page {index} is one flat color"
             );
-            let corner = image.pixels[image.pixels.len() - 1];
             assert_eq!(
-                corner,
-                egui::Color32::WHITE,
+                pixels[pixels.len() - 1],
+                [255, 255, 255, 255],
                 "page {index} bottom-right corner"
             );
         }
+    }
+
+    #[test]
+    fn a_render_reaches_gpui_as_bgra() {
+        let target = Target {
+            page: 0,
+            width: 1,
+            height: 1,
+        };
+        let image = bgra(vec![10, 20, 30, 255], target);
+        assert_eq!(image.as_bytes(0), Some(&[30, 20, 10, 255][..]));
     }
 }

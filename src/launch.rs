@@ -3,8 +3,29 @@
 use std::path::PathBuf;
 
 use crate::deck::{self, Deck};
-use crate::presenter::Projector;
 use crate::timer::Countdown;
+
+/// Where the projector window goes.
+#[derive(Clone)]
+pub enum Projector {
+    /// Fullscreen on a monitor: the requested connector, or else the first external one.
+    Monitor {
+        /// A connector name such as `DP-6`, from `--audience`.
+        requested: Option<String>,
+    },
+    /// A normal window, for rehearsal and screen sharing.
+    Windowed,
+}
+
+impl Projector {
+    /// The connector the audience asks for by name, if any.
+    pub fn requested(&self) -> Option<&str> {
+        match self {
+            Projector::Monitor { requested } => requested.as_deref(),
+            Projector::Windowed => None,
+        }
+    }
+}
 
 /// A talk ready to start: the deck, its notes, and where each window goes.
 #[derive(Clone)]

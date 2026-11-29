@@ -5,6 +5,14 @@ It follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and ppm use
 
 ## [Unreleased]
 
+### Changed
+
+- The interface runs on gpui instead of egui, and draws with Vulkan.
+  Outside NixOS, a Nix build needs nixGL's `nixVulkanIntel` instead of `nixGLIntel`.
+- Settings and recent decks live in `$XDG_DATA_HOME/ppm/settings.json`. Those in eframe's `app.ron` are not read.
+- The audience window keeps the screen awake too, so idle stays off while it covers the presenter.
+- A monitor plugged in or out is seen at once, without the one-second poll.
+
 ## [0.1.1] - 2026-11-13
 
 ### Fixed

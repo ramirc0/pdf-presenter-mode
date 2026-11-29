@@ -1,539 +1,574 @@
-//! The root window, from the start page to the presenter, and the projector window it opens, moves and closes.
+//! The presenter view: the current and next slides and the notes, or the overview,
+//! with the status bar below and the shortcut hint over them.
 
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use eframe::egui;
-use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use gpui::{
+    AnyElement, App, AppContext, Bounds, ClipboardItem, Context, CursorStyle, Entity,
+    InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, PaintQuad, ParentElement, Pixels,
+    Render, SharedString, StatefulInteractiveElement, Styled, Window, div, point, px, rgb, size,
+};
 
-use crate::awake::Awake;
-use crate::deck::Deck;
-use crate::launch::Launch;
-use crate::links::browsable;
-use crate::monitors::{Monitors, audience_monitor, names_of, next_audience_monitor};
-use crate::settings::{Recent, Settings};
-use crate::setup::Setup;
-use crate::stage::{Repaint, Stage, Window};
-use crate::talk::Outcome;
-use crate::watch;
+use crate::console::Console;
+use crate::links::{Destination, browsable};
+use crate::picture::{self, Picture, seam};
+use crate::screen::Screen;
+use crate::settings::Layout;
+use crate::stage::{Seam, Stage};
+use crate::talk::Action;
+use crate::timer::{Urgency, clock_face};
+use crate::{keys, logging, look, overview, xdg};
 
-/// Where the projector window goes.
-#[derive(Clone)]
-pub enum Projector {
-    /// Fullscreen on a monitor: the requested connector, or else the first external one.
-    Monitor {
-        /// A connector name such as `DP-6`, from `--audience`.
-        requested: Option<String>,
-    },
-    /// A normal window, for rehearsal and screen sharing.
-    Windowed,
-}
+/// The gap between a panel's edge and its content.
+const MARGIN: Pixels = px(8.0);
 
-impl Projector {
-    /// Whether the projector window has somewhere to go among `names`, with the presenter
-    /// fullscreen on `presenter`.
-    fn has_place(&self, names: &[String], presenter: Option<&str>) -> bool {
-        match self {
-            Projector::Windowed => true,
-            Projector::Monitor { requested } => {
-                audience_monitor(names, requested.as_deref(), presenter).is_some()
-            }
-        }
-    }
-
-    /// The connector the audience asks for by name, if any.
-    fn requested(&self) -> Option<&str> {
-        match self {
-            Projector::Monitor { requested } => requested.as_deref(),
-            Projector::Windowed => None,
-        }
-    }
-}
-
-/// The viewport of the projector window.
-pub fn projector_id() -> egui::ViewportId {
-    egui::ViewportId::from_hash_of("projector")
-}
-
-/// How often to look for a changed deck or notes file.
-const RELOAD_POLL: Duration = Duration::from_secs(1);
-
-/// The root window: the start page, then the presenter. During the talk it also decides
-/// where the projector window goes.
-pub struct Console {
-    phase: Phase,
-    monitors: Monitors,
-    placement: Arc<Mutex<Placement>>,
-    /// The monitor the presenter was last put on, or `None` while its monitor is missing.
-    presenter_on: Option<String>,
-    /// The monitor list last checked for missing requested monitors.
-    checked: Vec<String>,
-    /// The decks presented last, which the start page offers.
-    recent: Recent,
-}
-
-/// What the root window shows.
-enum Phase {
-    /// The start page, until it starts the talk.
-    Setup(Box<Setup>),
-    /// The talk, shared with the projector window.
-    Talk {
-        stage: Arc<Mutex<Stage>>,
-        /// Keeps the screen awake until ppm exits, if the compositor can.
-        _awake: Option<Awake>,
-    },
-}
-
-/// Where the two windows go. Both windows share it, because a covered window stops running
-/// its ui, and either window may get Alt+m.
-struct Placement {
-    projector: Projector,
-    /// The monitor the presenter goes fullscreen on, or `None` for a normal window.
-    presenter: Option<String>,
-    /// The monitor name the projector window is on, `window` when windowed, or `None` while it is closed.
-    shown_on: Option<String>,
-    /// The monitor the presenter window is on, as winit last reported it.
-    presenter_at: Option<String>,
-}
-
-impl Placement {
-    /// The monitor the audience is fullscreen on, if any.
-    fn audience_monitor(&self) -> Option<&str> {
-        match self.projector {
-            Projector::Monitor { .. } => self.shown_on.as_deref(),
-            Projector::Windowed => None,
-        }
-    }
-
-    /// One line for each monitor asked for by name that is not among `names`, saying what
-    /// happens without it.
-    fn missing(&self, names: &[String]) -> Vec<String> {
-        let connected: Vec<&str> = names
-            .iter()
-            .map(String::as_str)
-            .filter(|name| !name.is_empty())
-            .collect();
-        let requested = [
-            (self.projector.requested(), "there is no audience window"),
-            (
-                self.presenter.as_deref(),
-                "the presenter stays a normal window",
-            ),
-        ];
-        requested
-            .into_iter()
-            .filter_map(|(monitor, so)| {
-                let monitor = monitor.filter(|monitor| !connected.contains(monitor))?;
-                Some(format!(
-                    "Monitor {monitor} is not connected, so {so}. Connected: {}.",
-                    connected.join(", ")
-                ))
-            })
-            .collect()
-    }
-
-    /// Sends a fullscreen audience to the next monitor among `names` that the presenter is
-    /// not on, and returns its index. From then on the audience asks for that monitor by name.
-    fn move_audience(&mut self, names: &[String]) -> Option<usize> {
-        let Projector::Monitor { requested } = &mut self.projector else {
-            return None;
-        };
-        let next = next_audience_monitor(
-            names,
-            self.shown_on.as_deref(),
-            self.presenter_at.as_deref(),
-        )?;
-        log::info!("Alt+m moves the audience to {}", names[next]);
-        *requested = Some(names[next].clone());
-        self.shown_on = Some(names[next].clone());
-        Some(next)
-    }
-}
-
-/// Variables both nixGL wrappers set to Nix's Mesa. A browser from the system must not load it.
-const NIXGL: [&str; 5] = [
-    "LD_LIBRARY_PATH",
-    "LIBGL_DRIVERS_PATH",
-    "LIBVA_DRIVERS_PATH",
-    "__EGL_VENDOR_LIBRARY_FILENAMES",
-    "GBM_BACKENDS_PATH",
-];
-
-/// Takes the URLs egui was asked to open this frame, from a link on a slide or in the notes,
-/// out of its output, and returns those ppm opens (see [`browsable`]).
-/// eframe would only log that its `links` feature is off.
-fn take_urls(ctx: &egui::Context) -> Vec<String> {
-    let asked = ctx.output_mut(|output| {
-        let mut asked = Vec::new();
-        output.commands.retain(|command| match command {
-            egui::OutputCommand::OpenUrl(open) => {
-                asked.push(open.url.clone());
-                false
-            }
-            _ => true,
-        });
-        asked
-    });
-    asked
-        .into_iter()
-        .filter_map(|url| {
-            let opens = browsable(&url);
-            if opens.is_none() {
-                log::warn!("not opening {url}: ppm opens only web and mail links");
-            }
-            opens
-        })
-        .collect()
-}
-
-/// Opens the URLs asked for in `ui`'s window in the default browser, and says so in `stage`'s status bar.
-fn open_urls(ui: &egui::Ui, stage: &mut Stage) {
-    for url in take_urls(ui.ctx()) {
-        log::info!("opening {url}");
-        stage.notice(format!("opened {url}"));
-        let mut command = xdg_open(&url);
-        // A thread waits for it, so it leaves no zombie behind.
-        let waited =
-            std::thread::Builder::new()
-                .name("xdg-open".into())
-                .spawn(move || match command.status() {
-                    Ok(status) if status.success() => {}
-                    Ok(status) => log::warn!("xdg-open {url} failed: {status}"),
-                    Err(err) => log::warn!("cannot run xdg-open: {err}"),
-                });
-        if let Err(err) = waited {
-            log::warn!("cannot start xdg-open: {err}");
-        }
-    }
-}
-
-/// The command that opens `url` in the default browser, without nixGL's variables.
-fn xdg_open(url: &str) -> std::process::Command {
-    let mut command = std::process::Command::new("xdg-open");
-    command.arg(url);
-    for variable in NIXGL {
-        command.env_remove(variable);
-    }
-    command
-}
-
-/// Applies the keys pressed in `ui`'s window to `stage`, then quits or moves the audience
-/// among the monitors `names` if asked.
-fn handle_keys(ui: &egui::Ui, stage: &mut Stage, placement: &Mutex<Placement>, names: &[String]) {
-    match stage.handle_keys(ui) {
-        Outcome::Quit => {
-            ui.ctx()
-                .send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
-        }
-        Outcome::MoveAudience => {
-            let moved = placement
-                .lock()
-                .expect("placement poisoned")
-                .move_audience(names);
-            if let Some(index) = moved {
-                ui.ctx()
-                    .send_viewport_cmd_to(projector_id(), egui::ViewportCommand::SetMonitor(index));
-            }
-        }
-        Outcome::Continue => {}
-    }
-}
-
-impl Console {
-    /// The start page `page`, for a talk on `monitors` that offers the `recent` decks.
-    pub fn new(monitors: Monitors, recent: Recent, page: Setup) -> Self {
-        Self {
-            phase: Phase::Setup(Box::new(page)),
-            monitors,
-            placement: Arc::new(Mutex::new(Placement {
-                projector: Projector::Monitor { requested: None },
-                presenter: None,
-                shown_on: None,
-                presenter_at: None,
-            })),
-            presenter_on: None,
-            checked: Vec::new(),
-            recent,
-        }
-    }
-
-    /// Starts the talk `launch` describes, on its opened `deck`, with textures going to `ctx`
-    /// and the presenter preferences from `storage`. From now on the screen stays awake while
-    /// `window`, the root window, shows.
-    pub fn start(
-        &mut self,
-        launch: Launch,
-        deck: Deck,
-        ctx: &egui::Context,
-        storage: Option<&dyn eframe::Storage>,
-        window: &(impl HasWindowHandle + HasDisplayHandle),
-    ) {
-        let repaint: Repaint = Arc::new({
-            let ctx = ctx.clone();
-            move || {
-                ctx.request_repaint_of(egui::ViewportId::ROOT);
-                ctx.request_repaint_of(projector_id());
-            }
-        });
-        let reloads = watch::watch(
-            launch.watched(),
-            RELOAD_POLL,
-            {
-                let launch = launch.clone();
-                move || launch.open()
-            },
-            {
-                let repaint = repaint.clone();
-                move || repaint()
-            },
-        );
-        let stage = Stage::new(deck, Settings::load(storage), reloads, ctx.clone(), repaint);
-        self.recent.add(&launch.deck);
-        let mut placement = self.placement.lock().expect("placement poisoned");
-        placement.projector = launch.audience;
-        placement.presenter = launch.presenter;
-        drop(placement);
-        let awake = Awake::keep(window)
-            .inspect(|_| log::info!("the screen stays awake during the talk"))
-            .inspect_err(|err| log::warn!("cannot keep the screen awake: {err:#}"))
-            .ok();
-        self.phase = Phase::Talk {
-            stage: Arc::new(Mutex::new(stage)),
-            _awake: awake,
-        };
-    }
-
-    /// Logs each requested monitor that is not connected, once per monitor list.
-    fn report_missing(&mut self, names: &[String]) {
-        if names == self.checked {
-            return;
-        }
-        let placement = self.placement.lock().expect("placement poisoned");
-        for line in placement.missing(names) {
-            log::warn!("{line}");
-        }
-        drop(placement);
-        self.checked = names.to_vec();
-    }
-
-    /// Puts the presenter fullscreen on its monitor whenever that monitor comes back.
-    fn place_presenter(&mut self, ctx: &egui::Context, names: &[String]) {
-        let Some(monitor) = self
-            .placement
-            .lock()
-            .expect("placement poisoned")
-            .presenter
-            .clone()
-        else {
-            return;
-        };
-        match names.iter().position(|name| *name == monitor) {
-            Some(index) if self.presenter_on.as_ref() != Some(&monitor) => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::SetMonitor(index));
-                self.presenter_on = Some(monitor);
-            }
-            Some(_) => {}
-            None => self.presenter_on = None,
-        }
-    }
-
-    fn show_projector(&mut self, ctx: &egui::Context, stage: &Arc<Mutex<Stage>>, names: &[String]) {
-        let builder = egui::ViewportBuilder::default()
-            .with_title("ppm audience")
-            .with_app_id("ppm");
-        let mut placement = self.placement.lock().expect("placement poisoned");
-        let placed = match &placement.projector {
-            Projector::Windowed => Some((builder, String::from("window"))),
-            Projector::Monitor { requested } => {
-                audience_monitor(names, requested.as_deref(), placement.presenter.as_deref()).map(
-                    |index| {
-                        // egui only moves the window when the index changes. A replug can
-                        // change the monitor behind the same index.
-                        if placement
-                            .shown_on
-                            .as_ref()
-                            .is_some_and(|on| *on != names[index])
-                        {
-                            ctx.send_viewport_cmd_to(
-                                projector_id(),
-                                egui::ViewportCommand::SetMonitor(index),
-                            );
-                        }
-                        (builder.with_monitor(index), names[index].clone())
-                    },
-                )
-            }
-        };
-        let Some((builder, monitor)) = placed else {
-            // Not showing the viewport this frame closes it, so it cannot land on the laptop panel.
-            if placement.shown_on.take().is_some() {
-                log::info!("audience closed");
-                stage
-                    .lock()
-                    .expect("stage poisoned")
-                    .close(Window::Projector);
-                // This window drew the audience view if swapped. The next frame draws the presenter.
-                ctx.request_repaint();
-            }
-            return;
-        };
-        if placement.shown_on.as_ref() != Some(&monitor) {
-            log::info!("audience on {monitor}");
-        }
-        placement.shown_on = Some(monitor);
-        drop(placement);
-        let stage = stage.clone();
-        let monitors = self.monitors.clone();
-        let placement = self.placement.clone();
-        ctx.show_viewport_deferred(projector_id(), builder, move |ui, _class| {
-            // After an unplug the compositor can move this window over the presenter. A covered
-            // Wayland window gets no frame callbacks, so the presenter's ui, which closes this
-            // window, stops running. Leaving fullscreen uncovers it.
-            let names = names_of(&monitors.lock().expect("monitor list poisoned"));
-            let (has_place, audience, missing) = {
-                let placement = placement.lock().expect("placement poisoned");
-                let has_place = placement
-                    .projector
-                    .has_place(&names, placement.presenter.as_deref());
-                (
-                    has_place,
-                    placement.audience_monitor().map(String::from),
-                    placement.missing(&names),
-                )
+/// The presenter view of `screen`'s window.
+pub fn view(screen: &mut Screen, window: &mut Window, cx: &mut Context<Screen>) -> AnyElement {
+    // Reading the clock repaints this window as it ticks, for the clock and the timers.
+    screen.clock.read(cx);
+    let handle = screen.stage.clone();
+    let stage = handle.read(cx);
+    let viewport = window.viewport_size();
+    let scale = window.scale_factor();
+    let warnings = stage.warnings();
+    let status = status_bar(stage, &handle, &warnings);
+    let body = Bounds::new(
+        point(px(0.0), px(0.0)),
+        size(viewport.width, viewport.height - status.height),
+    );
+    let mut pictures = Vec::new();
+    let mut lines = Vec::new();
+    let mut overlays = Vec::new();
+    let mut thumbnails = Vec::new();
+    let mut current = None;
+    if let Some(selected) = stage.talk().overview() {
+        let grid = overview::grid(stage, &handle, body, scale, selected, MARGIN);
+        thumbnails = grid.pictures.iter().map(|picture| picture.target).collect();
+        pictures = grid.pictures;
+        lines = grid.outlines;
+        overlays = grid.spots;
+    } else {
+        let panels = Panels::of(stage, body);
+        let splits = stage.talk().settings().splits();
+        for (seam, across, side_by_side) in panels.handles {
+            let share = match seam {
+                Seam::Columns => splits.columns,
+                Seam::Rows => splits.rows,
             };
-            if !has_place {
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            overlays.push(handle_of(seam, across, share, side_by_side, cx).into_any_element());
+        }
+        lines.extend(panels.seams);
+        let talk = stage.talk();
+        let now = Picture::of(stage, Some(talk.slide()), panels.current, scale, true);
+        let next = Picture::of(stage, talk.next_slide(), panels.next, scale, false);
+        if let Some(now) = &now {
+            overlays.push(current_slide(stage, &handle, now.rect).into_any_element());
+            current = Some(now.rect);
+        }
+        overlays.push(notes(stage, panels.notes).into_any_element());
+        pictures.extend(now);
+        pictures.extend(next);
+    }
+    lines.push(seam(body.bottom_left(), viewport.width, false));
+    let help = stage.talk().help();
+    let shown = pictures
+        .iter()
+        .map(|picture| picture.target)
+        .filter(|target| !thumbnails.contains(target))
+        .collect();
+    let role = screen.window;
+    handle.update(cx, |stage, cx| stage.show(role, shown, thumbnails, cx));
+    div()
+        .size_full()
+        .relative()
+        .on_mouse_move(cx.listener(move |screen, event: &MouseMoveEvent, _, cx| {
+            if event.pressed_button != Some(MouseButton::Left) {
                 return;
             }
-            let mut stage = stage.lock().expect("stage poisoned");
-            handle_keys(ui, &mut stage, &placement, &names);
-            stage.draw(ui, Window::Projector, audience.as_deref(), &missing);
-            open_urls(ui, &mut stage);
-        });
+            if let Some((seam, across)) = screen.dragging {
+                let share = match seam {
+                    Seam::Columns => (event.position.x - across.origin.x) / across.size.width,
+                    Seam::Rows => (event.position.y - across.origin.y) / across.size.height,
+                };
+                screen
+                    .stage
+                    .update(cx, |stage, cx| stage.resize(seam, share, cx));
+            } else if let Some(rect) = current {
+                let at = Picture::fraction(rect, event.position);
+                screen
+                    .stage
+                    .update(cx, |stage, cx| stage.extend_stroke(at, cx));
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|screen, _, _, cx| {
+                screen.stage.update(cx, |stage, cx| {
+                    stage.end_stroke();
+                    if screen.dragging.take().is_some() {
+                        stage.settle(cx);
+                    }
+                });
+            }),
+        )
+        .child(picture::paint(pictures, lines))
+        .children(overlays)
+        .child(status.element)
+        .children(help.then(shortcuts))
+        .into_any_element()
+}
+
+/// Where the current slide, the next slide and the notes go, and the seams between them.
+struct Panels {
+    current: Bounds<Pixels>,
+    next: Bounds<Pixels>,
+    notes: Bounds<Pixels>,
+    seams: Vec<PaintQuad>,
+    /// Each seam, the space it divides, and whether it divides it side by side.
+    handles: [(Seam, Bounds<Pixels>, bool); 2],
+}
+
+impl Panels {
+    /// The panels of `stage`'s layout over `body`, at its saved shares.
+    fn of(stage: &Stage, body: Bounds<Pixels>) -> Self {
+        let settings = stage.talk().settings();
+        let splits = settings.splits();
+        let (left, right, columns) = split(body, splits.columns, true);
+        let side = match settings.layout {
+            Layout::SlidesFirst => right,
+            Layout::NotesFirst => left,
+        };
+        let (top, bottom, rows) = split(side, splits.rows, false);
+        let [current, next, notes] = match settings.layout {
+            Layout::SlidesFirst => [left, top, bottom],
+            Layout::NotesFirst => [top, bottom, right],
+        }
+        .map(|rect| rect.dilate(-MARGIN));
+        Self {
+            current,
+            next,
+            notes,
+            seams: vec![columns, rows],
+            handles: [(Seam::Columns, body, true), (Seam::Rows, side, false)],
+        }
     }
 }
 
-impl eframe::App for Console {
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        let list = self.monitors.lock().expect("monitor list poisoned").clone();
-        let stage = match &mut self.phase {
-            Phase::Setup(setup) => {
-                let here = frame
-                    .winit_window()
-                    .and_then(|window| window.current_monitor())
-                    .and_then(|monitor| monitor.name());
-                // Wayland names the window's monitor after it first shows, and no event repaints then.
-                if here.is_none() {
-                    ui.ctx().request_repaint_after(Duration::from_millis(100));
-                }
-                if let Some((launch, deck)) = setup.show(ui, &list, here.as_deref(), &self.recent) {
-                    self.start(launch, deck, ui.ctx(), frame.storage(), frame);
-                    ui.ctx().request_repaint();
-                }
-                return;
+/// The strip over `seam`, at `share` of the space `across`, where a drag moves it.
+fn handle_of(
+    seam: Seam,
+    across: Bounds<Pixels>,
+    share: f32,
+    side_by_side: bool,
+    cx: &Context<Screen>,
+) -> impl IntoElement {
+    let Bounds {
+        origin,
+        size: extent,
+    } = across;
+    let strip = if side_by_side {
+        Bounds::new(
+            point(origin.x + extent.width * share - MARGIN, origin.y),
+            size(MARGIN * 2.0, extent.height),
+        )
+    } else {
+        Bounds::new(
+            point(origin.x, origin.y + extent.height * share - MARGIN),
+            size(extent.width, MARGIN * 2.0),
+        )
+    };
+    div()
+        .absolute()
+        .left(strip.origin.x)
+        .top(strip.origin.y)
+        .w(strip.size.width)
+        .h(strip.size.height)
+        .cursor(if side_by_side {
+            CursorStyle::ResizeLeftRight
+        } else {
+            CursorStyle::ResizeUpDown
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |screen, _, _, _| screen.dragging = Some((seam, across))),
+        )
+}
+
+/// Splits `rect` side by side or top to bottom, giving the first part `share` of it,
+/// and the seam between the two.
+fn split(
+    rect: Bounds<Pixels>,
+    share: f32,
+    side_by_side: bool,
+) -> (Bounds<Pixels>, Bounds<Pixels>, PaintQuad) {
+    let Bounds {
+        origin,
+        size: extent,
+    } = rect;
+    if side_by_side {
+        let width = extent.width * share;
+        let first = Bounds::new(origin, size(width, extent.height));
+        let second = Bounds::new(
+            point(origin.x + width, origin.y),
+            size(extent.width - width, extent.height),
+        );
+        (first, second, seam(second.origin, extent.height, true))
+    } else {
+        let height = extent.height * share;
+        let first = Bounds::new(origin, size(extent.width, height));
+        let second = Bounds::new(
+            point(origin.x, origin.y + height),
+            size(extent.width, extent.height - height),
+        );
+        (first, second, seam(second.origin, extent.width, false))
+    }
+}
+
+/// A spot over the current slide at `rect`: the laser follows the mouse there, a drag draws ink,
+/// and with the laser off, its links can be clicked.
+fn current_slide(stage: &Stage, handle: &Entity<Stage>, rect: Bounds<Pixels>) -> impl IntoElement {
+    let laser = stage.talk().laser();
+    let links = if laser {
+        Vec::new()
+    } else {
+        let slide = stage.talk().slide();
+        stage
+            .links_on(slide)
+            .iter()
+            .enumerate()
+            .map(|(index, link)| link_spot(handle, rect, index, link).into_any_element())
+            .collect()
+    };
+    div()
+        .id("current slide")
+        .absolute()
+        .left(rect.origin.x)
+        .top(rect.origin.y)
+        .w(rect.size.width)
+        .h(rect.size.height)
+        .on_mouse_move({
+            let stage = handle.clone();
+            move |event: &MouseMoveEvent, window, cx| {
+                let at = Picture::fraction(rect, event.position);
+                let aiming = stage.update(cx, |stage, cx| {
+                    stage.aim(Some(at), cx);
+                    stage.laser().is_some()
+                });
+                gpui_linux::set_pointer_hidden(&*window, aiming);
             }
-            Phase::Talk { stage, .. } => stage.clone(),
-        };
-        let names = names_of(&list);
-        self.report_missing(&names);
-        self.place_presenter(ui.ctx(), &names);
-        let (audience, missing) = {
-            let mut placement = self.placement.lock().expect("placement poisoned");
-            placement.presenter_at = frame
-                .winit_window()
-                .and_then(|window| window.current_monitor())
-                .and_then(|monitor| monitor.name());
-            (
-                placement.audience_monitor().map(String::from),
-                placement.missing(&names),
+        })
+        .on_hover({
+            let stage = handle.clone();
+            move |hovered, window, cx| {
+                if !hovered {
+                    stage.update(cx, |stage, cx| stage.aim(None, cx));
+                    gpui_linux::set_pointer_hidden(&*window, false);
+                }
+            }
+        })
+        .on_mouse_down(MouseButton::Left, {
+            let stage = handle.clone();
+            move |event, _, cx| {
+                let at = Picture::fraction(rect, event.position);
+                stage.update(cx, |stage, cx| stage.start_stroke(at, cx));
+            }
+        })
+        .children(links)
+}
+
+/// A clickable spot over link `index` of the current slide at `rect`. A link to a slide goes there,
+/// and a web link opens in the browser.
+fn link_spot(
+    handle: &Entity<Stage>,
+    rect: Bounds<Pixels>,
+    index: usize,
+    link: &crate::links::Link,
+) -> impl IntoElement {
+    let area = link.area;
+    let spot = div()
+        .id(("link", index))
+        .absolute()
+        .left(rect.size.width * area.x0 as f32)
+        .top(rect.size.height * area.y0 as f32)
+        .w(rect.size.width * (area.x1 - area.x0) as f32)
+        .h(rect.size.height * (area.y1 - area.y0) as f32);
+    let stage = handle.clone();
+    match &link.to {
+        Destination::Slide(slide) => {
+            let slide = *slide;
+            spot.cursor_pointer()
+                .tooltip(tip(format!("slide {}", slide + 1)))
+                .on_click(move |_, _, cx| {
+                    stage.update(cx, |stage, cx| stage.apply(Action::Pick(slide), cx));
+                })
+        }
+        Destination::Web(uri) => match browsable(uri) {
+            Some(url) => spot
+                .cursor_pointer()
+                .tooltip(tip(url.clone()))
+                .on_click(move |_, _, cx| Console::open_url(&url, &stage, cx)),
+            None => spot.tooltip(tip(format!(
+                "{uri}, not opened: ppm opens only web and mail links"
+            ))),
+        },
+    }
+}
+
+/// A tooltip that says `text`.
+fn tip(text: String) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
+    let text = SharedString::from(text);
+    move |_, cx| cx.new(|_| Tip(text.clone())).into()
+}
+
+/// The text of a tooltip.
+struct Tip(SharedString);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .bg(rgb(0x1b1b1b))
+            .border_1()
+            .border_color(look::seam())
+            .px(px(6.0))
+            .py(px(2.0))
+            .text_color(look::strong())
+            .child(self.0.clone())
+    }
+}
+
+/// The notes of the current slide, over `rect`.
+fn notes(stage: &Stage, rect: Bounds<Pixels>) -> impl IntoElement {
+    let note = stage
+        .notes()
+        .on_page(stage.talk().slide())
+        .unwrap_or_default();
+    let text_size = look::BODY * stage.talk().settings().notes_scale;
+    div()
+        .absolute()
+        .left(rect.origin.x)
+        .top(rect.origin.y)
+        .w(rect.size.width)
+        .h(rect.size.height)
+        .overflow_hidden()
+        .text_size(text_size)
+        .line_height(text_size * look::LINE_HEIGHT)
+        .text_color(look::notes())
+        .child(SharedString::from(note.to_string()))
+}
+
+/// The status bar and its height. Its height comes from its line count, so the slides above it
+/// can be placed in the same frame.
+struct StatusBar {
+    height: Pixels,
+    element: AnyElement,
+}
+
+/// The status bar of `stage`: the `warnings` in red, where the log file is, and the status line.
+fn status_bar(stage: &Stage, handle: &Entity<Stage>, warnings: &[String]) -> StatusBar {
+    let text_size = look::BODY * look::STATUS_SCALE;
+    let line = text_size * look::LINE_HEIGHT;
+    let mut rows: Vec<AnyElement> = Vec::new();
+    for (index, warning) in warnings.iter().enumerate() {
+        rows.push(
+            copyable(
+                ("warning", index),
+                format!("! {warning}"),
+                warning.clone(),
+                handle,
             )
-        };
-        {
-            let mut stage = stage.lock().expect("stage poisoned");
-            handle_keys(ui, &mut stage, &self.placement, &names);
-            stage.draw(ui, Window::Main, audience.as_deref(), &missing);
-            open_urls(ui, &mut stage);
-        }
-        self.show_projector(ui.ctx(), &stage, &names);
-    }
-
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        self.recent.save(storage);
-        if let Phase::Talk { stage, .. } = &self.phase {
-            stage
-                .lock()
-                .expect("stage poisoned")
-                .settings()
-                .save(storage);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_browsable_urls_are_taken_out_to_open() {
-        let ctx = egui::Context::default();
-        let mut taken = Vec::new();
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            ui.ctx()
-                .open_url(egui::OpenUrl::new_tab("file:///etc/hostname"));
-            ui.ctx()
-                .open_url(egui::OpenUrl::new_tab("https://typst.app"));
-            ui.ctx().copy_text("a warning".into());
-            taken = take_urls(ui.ctx());
-        });
-        output.textures_delta.clear();
-        assert_eq!(taken, ["https://typst.app"]);
-        // egui-winit gets no URL, only the other commands.
-        assert_eq!(
-            output.platform_output.commands,
-            [egui::OutputCommand::CopyText("a warning".into())]
+            .text_color(look::error())
+            .into_any_element(),
         );
     }
+    if !warnings.is_empty()
+        && let Some(file) = logging::file()
+    {
+        rows.push(
+            copyable(
+                ("log", 0),
+                format!("Full log: {}", xdg::tilde_home(file)),
+                file.display().to_string(),
+                handle,
+            )
+            .text_color(look::weak())
+            .into_any_element(),
+        );
+    }
+    rows.push(status_row(stage).into_any_element());
+    let height = MARGIN * 2.0 + line * rows.len() as f32;
+    let element = div()
+        .absolute()
+        .left_0()
+        .bottom_0()
+        .w_full()
+        .h(height)
+        .p(MARGIN)
+        .flex()
+        .flex_col()
+        .text_size(text_size)
+        .line_height(line)
+        .children(rows)
+        .into_any_element();
+    StatusBar { height, element }
+}
 
-    #[test]
-    fn the_browser_does_not_inherit_nixgl() {
-        let command = xdg_open("https://typst.app");
-        let removed: Vec<&std::ffi::OsStr> = command
-            .get_envs()
-            .filter(|(_, value)| value.is_none())
-            .map(|(name, _)| name)
-            .collect();
-        for variable in NIXGL {
-            assert!(
-                removed.contains(&std::ffi::OsStr::new(variable)),
-                "{variable}"
+/// A line that a click copies, cut short to fit, with a hand over it. It shows `shown` and copies `copied`.
+fn copyable(
+    id: (&'static str, usize),
+    shown: String,
+    copied: String,
+    handle: &Entity<Stage>,
+) -> gpui::Stateful<gpui::Div> {
+    let stage = handle.clone();
+    div()
+        .id(id)
+        .w_full()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .cursor_pointer()
+        .child(shown)
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+            stage.update(cx, |stage, cx| stage.show_notice("copied".into(), cx));
+        })
+}
+
+/// The clock, the timers, the slide number, the audience's monitor and the badges, in one line.
+fn status_row(stage: &Stage) -> impl IntoElement {
+    let talk = stage.talk();
+    let wall = jiff::Zoned::now();
+    // Whole seconds, so elapsed and left always add up to the goal.
+    let elapsed = Duration::from_secs(talk.timer().elapsed(Instant::now()).as_secs());
+    let schedule = stage.notes().schedule;
+    let paused = if talk.timer().paused() {
+        " (paused)"
+    } else {
+        ""
+    };
+    let mut items: Vec<AnyElement> = vec![
+        div()
+            .text_color(look::strong())
+            .child(wall.strftime("%H:%M").to_string())
+            .into_any_element(),
+        div()
+            .child(format!(
+                "elapsed {}{paused}",
+                clock_face(elapsed.try_into().unwrap_or_default())
+            ))
+            .into_any_element(),
+    ];
+    if let Some(left) = schedule.remaining(elapsed, wall.time()) {
+        let color = match schedule.urgency(left) {
+            Urgency::Calm => look::text(),
+            Urgency::Closing => look::warn(),
+            Urgency::Over => look::error(),
+        };
+        items.push(
+            div()
+                .text_color(color)
+                .child(format!("left {}", clock_face(left)))
+                .into_any_element(),
+        );
+    }
+    items.push(
+        div()
+            .child(format!("slide {} / {}", talk.slide() + 1, talk.slides()))
+            .into_any_element(),
+    );
+    if let Some(monitor) = stage.audience_monitor() {
+        items.push(
+            div()
+                .child(format!("audience {monitor}"))
+                .into_any_element(),
+        );
+    }
+    if let Some(typed) = talk.goto() {
+        let typed = if typed == 0 {
+            String::new()
+        } else {
+            typed.to_string()
+        };
+        items.push(
+            div()
+                .text_color(look::strong())
+                .child(format!("go to slide: {typed}_"))
+                .into_any_element(),
+        );
+    }
+    for (on, text) in [
+        (talk.blanked(), " BLANK "),
+        (talk.frozen(), " FROZEN "),
+        (talk.laser(), " LASER "),
+    ] {
+        if on {
+            items.push(
+                div()
+                    .bg(look::warn())
+                    .text_color(rgb(0x000000))
+                    .child(text)
+                    .into_any_element(),
             );
         }
     }
-
-    #[test]
-    fn missing_names_each_requested_monitor_that_is_not_connected() {
-        let placement = Placement {
-            projector: Projector::Monitor {
-                requested: Some("DP-6".into()),
-            },
-            presenter: Some("eDP-1".into()),
-            shown_on: None,
-            presenter_at: None,
-        };
-        let names = ["HDMI-A-1".to_string(), String::new()];
-        assert_eq!(
-            placement.missing(&names),
-            [
-                "Monitor DP-6 is not connected, so there is no audience window. Connected: HDMI-A-1.",
-                "Monitor eDP-1 is not connected, so the presenter stays a normal window. Connected: HDMI-A-1.",
-            ]
-        );
-        assert!(
-            placement
-                .missing(&["eDP-1".into(), "DP-6".into()])
-                .is_empty()
+    if talk.quit_armed() {
+        items.push(
+            div()
+                .text_color(look::warn())
+                .child("Press q again to quit")
+                .into_any_element(),
         );
     }
+    if let Some(notice) = stage.notice() {
+        items.push(div().child(notice.to_string()).into_any_element());
+    }
+    div()
+        .flex()
+        .flex_row()
+        .gap(px(16.0))
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .children(items)
+}
+
+/// The shortcut hint, built from the key table: keys without a modifier, then the Alt layer.
+fn shortcuts() -> impl IntoElement {
+    let mut table = div()
+        .p(px(12.0))
+        .bg(rgb(0x1b1b1b))
+        .border_1()
+        .border_color(look::seam())
+        .flex()
+        .flex_col()
+        .text_size(look::BODY * look::STATUS_SCALE);
+    for alt in [false, true] {
+        table = table.child(div().text_color(look::strong()).child(if alt {
+            "With Alt held"
+        } else {
+            "Keys"
+        }));
+        // Two columns, each as wide as its widest line. Every line is one line high, so rows align.
+        let column = || div().flex().flex_col().gap_y(px(4.0)).whitespace_nowrap();
+        let (mut pressed, mut does) = (column(), column());
+        for binding in keys::BINDINGS.iter().filter(|binding| binding.alt == alt) {
+            let keys: Vec<&str> = binding.keys.iter().map(|&key| keys::label(key)).collect();
+            pressed = pressed.child(keys.join(", "));
+            does = does.child(binding.does);
+        }
+        let rows = div()
+            .flex()
+            .flex_row()
+            .gap_x(px(24.0))
+            .mb(px(8.0))
+            .child(pressed)
+            .child(does);
+        table = table.child(rows);
+    }
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(table)
 }

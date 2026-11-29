@@ -1,8 +1,6 @@
 //! Choosing the monitor for the audience window.
 
-use std::sync::{Arc, Mutex};
-
-use eframe::egui;
+use gpui::{Bounds, Pixels};
 
 /// A connected monitor.
 #[derive(Clone, Debug, PartialEq)]
@@ -11,13 +9,9 @@ pub struct Monitor {
     pub name: String,
     /// The width and height in physical pixels.
     pub pixels: [u32; 2],
-    /// Where the compositor puts it, in logical pixels.
-    /// Wayland gives winit only whole scales, so with fractional scaling it comes out too small.
-    pub area: egui::Rect,
+    /// Where the compositor puts it, in logical pixels, as `xdg_output` reports it.
+    pub area: Bounds<Pixels>,
 }
-
-/// The connected monitors in winit's `available_monitors()` order, shared by the event loop and the GUI.
-pub type Monitors = Arc<Mutex<Vec<Monitor>>>;
 
 /// The names of `monitors`, in order.
 pub fn names_of(monitors: &[Monitor]) -> Vec<String> {

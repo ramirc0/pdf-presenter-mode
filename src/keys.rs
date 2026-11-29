@@ -1,13 +1,13 @@
 //! Key bindings, shared by every window, and the shortcut hint built from them.
 
-use eframe::egui::{self, Key};
+use gpui::Keystroke;
 
 use crate::talk::Action;
 
 /// Keys that trigger one action, with or without Alt held.
 pub struct Binding {
-    /// Any of these keys triggers the action.
-    pub keys: &'static [Key],
+    /// Any of these keys triggers the action. They are gpui's key names, such as `right` or `?`.
+    pub keys: &'static [&'static str],
     /// Whether Alt must be held. Keys without Alt are for navigation and core app controls.
     pub alt: bool,
     /// What the keys do.
@@ -19,157 +19,157 @@ pub struct Binding {
 /// Every binding, in the order the shortcut hint lists them.
 pub const BINDINGS: &[Binding] = &[
     Binding {
-        keys: &[Key::ArrowRight, Key::Space, Key::PageDown, Key::L],
+        keys: &["right", "space", "pagedown", "l"],
         alt: false,
         action: Action::Next,
         does: "next slide",
     },
     Binding {
-        keys: &[Key::ArrowLeft, Key::PageUp, Key::H],
+        keys: &["left", "pageup", "h"],
         alt: false,
         action: Action::Previous,
         does: "previous slide",
     },
     Binding {
-        keys: &[Key::ArrowDown, Key::J],
+        keys: &["down", "j"],
         alt: false,
         action: Action::Down,
         does: "next slide, or down a row in the overview",
     },
     Binding {
-        keys: &[Key::ArrowUp, Key::K],
+        keys: &["up", "k"],
         alt: false,
         action: Action::Up,
         does: "previous slide, or up a row in the overview",
     },
     Binding {
-        keys: &[Key::Home],
+        keys: &["home"],
         alt: false,
         action: Action::First,
         does: "first slide",
     },
     Binding {
-        keys: &[Key::End],
+        keys: &["end"],
         alt: false,
         action: Action::Last,
         does: "last slide",
     },
     Binding {
-        keys: &[Key::Tab],
+        keys: &["tab"],
         alt: false,
         action: Action::Overview,
         does: "overview of all slides",
     },
     Binding {
-        keys: &[Key::G],
+        keys: &["g"],
         alt: false,
         action: Action::GoTo,
         does: "go to a slide: type its number, then Enter",
     },
     Binding {
-        keys: &[Key::Enter],
+        keys: &["enter"],
         alt: false,
         action: Action::Confirm,
         does: "confirm",
     },
     Binding {
-        keys: &[Key::Backspace],
+        keys: &["backspace"],
         alt: false,
         action: Action::Backspace,
         does: "delete a digit",
     },
     Binding {
-        keys: &[Key::B, Key::Period],
+        keys: &["b", "."],
         alt: false,
         action: Action::Blank,
         does: "blank the audience, or show it again",
     },
     Binding {
-        keys: &[Key::F],
+        keys: &["f"],
         alt: false,
         action: Action::Fullscreen,
         does: "toggle fullscreen",
     },
     Binding {
-        keys: &[Key::Questionmark],
+        keys: &["?"],
         alt: false,
         action: Action::Help,
         does: "show or hide these shortcuts",
     },
     Binding {
-        keys: &[Key::Escape],
+        keys: &["escape"],
         alt: false,
         action: Action::Cancel,
         does: "close",
     },
     Binding {
-        keys: &[Key::Q],
+        keys: &["q"],
         alt: false,
         action: Action::Quit,
         does: "quit, when pressed twice",
     },
     Binding {
-        keys: &[Key::F],
+        keys: &["f"],
         alt: true,
         action: Action::Freeze,
         does: "freeze the audience, or let it follow again",
     },
     Binding {
-        keys: &[Key::L],
+        keys: &["l"],
         alt: true,
         action: Action::Laser,
         does: "laser pointer: point with the mouse, and drag to draw",
     },
     Binding {
-        keys: &[Key::E],
+        keys: &["e"],
         alt: true,
         action: Action::Erase,
         does: "erase the ink on the current slide",
     },
     Binding {
-        keys: &[Key::S],
+        keys: &["s"],
         alt: true,
         action: Action::StartTimer,
         does: "start the timer",
     },
     Binding {
-        keys: &[Key::P],
+        keys: &["p"],
         alt: true,
         action: Action::PauseTimer,
         does: "pause or resume the timer",
     },
     Binding {
-        keys: &[Key::R],
+        keys: &["r"],
         alt: true,
         action: Action::ResetTimer,
         does: "reset the timer",
     },
     Binding {
-        keys: &[Key::V],
+        keys: &["v"],
         alt: true,
         action: Action::Layout,
         does: "switch the presenter layout",
     },
     Binding {
-        keys: &[Key::Plus, Key::Equals],
+        keys: &["+", "="],
         alt: true,
         action: Action::BiggerNotes,
         does: "larger notes",
     },
     Binding {
-        keys: &[Key::Minus],
+        keys: &["-"],
         alt: true,
         action: Action::SmallerNotes,
         does: "smaller notes",
     },
     Binding {
-        keys: &[Key::X],
+        keys: &["x"],
         alt: true,
         action: Action::Swap,
         does: "swap the two windows' views",
     },
     Binding {
-        keys: &[Key::M],
+        keys: &["m"],
         alt: true,
         action: Action::MoveAudience,
         does: "move the audience to the next monitor",
@@ -177,42 +177,16 @@ pub const BINDINGS: &[Binding] = &[
 ];
 
 /// The digit keys, in order from 0. They type a slide number after `g`.
-const DIGITS: [Key; 10] = [
-    Key::Num0,
-    Key::Num1,
-    Key::Num2,
-    Key::Num3,
-    Key::Num4,
-    Key::Num5,
-    Key::Num6,
-    Key::Num7,
-    Key::Num8,
-    Key::Num9,
-];
+const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
 
-/// The actions for the keys pressed this frame, in order.
-pub fn actions(input: &egui::InputState) -> Vec<Action> {
-    input
-        .events
-        .iter()
-        .filter_map(|event| match event {
-            egui::Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-                ..
-            } => action_for(*key, *modifiers),
-            _ => None,
-        })
-        .collect()
-}
-
-/// The action bound to `key` under `modifiers`. Shift is ignored, since `?` and `+` need it.
-/// Ctrl combinations belong to the system.
-fn action_for(key: Key, modifiers: egui::Modifiers) -> Option<Action> {
-    if modifiers.ctrl || modifiers.command || modifiers.mac_cmd {
+/// The action bound to `keystroke`. Shift is ignored, since `?` and `+` need it.
+/// Ctrl and Super combinations belong to the system.
+pub fn action_for(keystroke: &Keystroke) -> Option<Action> {
+    let modifiers = keystroke.modifiers;
+    if modifiers.control || modifiers.platform {
         return None;
     }
+    let key = keystroke.key.as_str();
     if !modifiers.alt
         && let Some(digit) = DIGITS.iter().position(|&d| d == key)
     {
@@ -225,83 +199,103 @@ fn action_for(key: Key, modifiers: egui::Modifiers) -> Option<Action> {
 }
 
 /// How the shortcut hint names `key`: `l` for a letter, `Right` for an arrow, `?` for a sign.
-pub fn label(key: Key) -> String {
-    let name = key.symbol_or_name();
+pub fn label(key: &'static str) -> &'static str {
     match key {
-        Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp => key.name().into(),
-        _ if name.len() == 1 => name.to_lowercase(),
-        _ => name.into(),
+        "right" => "Right",
+        "left" => "Left",
+        "down" => "Down",
+        "up" => "Up",
+        "space" => "Space",
+        "pagedown" => "PageDown",
+        "pageup" => "PageUp",
+        "home" => "Home",
+        "end" => "End",
+        "tab" => "Tab",
+        "enter" => "Enter",
+        "backspace" => "Backspace",
+        "escape" => "Escape",
+        _ => key,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use gpui::Modifiers;
+
     use super::*;
 
-    const ALT: egui::Modifiers = egui::Modifiers::ALT;
-    const NONE: egui::Modifiers = egui::Modifiers::NONE;
+    /// The action for a keystroke in gpui's notation, such as `alt-x`.
+    fn action(keystroke: &'static str) -> Option<Action> {
+        action_for(&Keystroke::parse(keystroke).unwrap())
+    }
 
     #[test]
     fn clicker_keys_navigate() {
-        assert_eq!(action_for(Key::PageDown, NONE), Some(Action::Next));
-        assert_eq!(action_for(Key::PageUp, NONE), Some(Action::Previous));
+        assert_eq!(action("pagedown"), Some(Action::Next));
+        assert_eq!(action("pageup"), Some(Action::Previous));
     }
 
     #[test]
     fn vim_keys_navigate() {
-        assert_eq!(action_for(Key::L, NONE), Some(Action::Next));
-        assert_eq!(action_for(Key::H, NONE), Some(Action::Previous));
-        for key in [Key::J, Key::ArrowDown] {
-            assert_eq!(action_for(key, NONE), Some(Action::Down), "{key:?}");
+        assert_eq!(action("l"), Some(Action::Next));
+        assert_eq!(action("h"), Some(Action::Previous));
+        for key in ["j", "down"] {
+            assert_eq!(action(key), Some(Action::Down), "{key}");
         }
-        for key in [Key::K, Key::ArrowUp] {
-            assert_eq!(action_for(key, NONE), Some(Action::Up), "{key:?}");
+        for key in ["k", "up"] {
+            assert_eq!(action(key), Some(Action::Up), "{key}");
         }
     }
 
     #[test]
     fn digits_type_numbers() {
-        assert_eq!(action_for(Key::Num7, NONE), Some(Action::Digit(7)));
-        assert_eq!(action_for(Key::Num7, ALT), None);
+        assert_eq!(action("7"), Some(Action::Digit(7)));
+        assert_eq!(action("alt-7"), None);
     }
 
     #[test]
     fn swap_needs_alt() {
-        assert_eq!(action_for(Key::X, NONE), None);
-        assert_eq!(action_for(Key::X, ALT), Some(Action::Swap));
+        assert_eq!(action("x"), None);
+        assert_eq!(action("alt-x"), Some(Action::Swap));
     }
 
     #[test]
     fn the_laser_needs_alt() {
-        assert_eq!(action_for(Key::L, ALT), Some(Action::Laser));
-        assert_eq!(action_for(Key::L, NONE), Some(Action::Next));
+        assert_eq!(action("alt-l"), Some(Action::Laser));
+        assert_eq!(action("l"), Some(Action::Next));
     }
 
     #[test]
     fn moving_the_audience_needs_alt() {
-        assert_eq!(action_for(Key::M, ALT), Some(Action::MoveAudience));
-        assert_eq!(action_for(Key::M, NONE), None);
+        assert_eq!(action("alt-m"), Some(Action::MoveAudience));
+        assert_eq!(action("m"), None);
     }
 
     #[test]
     fn erasing_needs_alt() {
-        assert_eq!(action_for(Key::E, ALT), Some(Action::Erase));
-        assert_eq!(action_for(Key::E, NONE), None);
+        assert_eq!(action("alt-e"), Some(Action::Erase));
+        assert_eq!(action("e"), None);
     }
 
     #[test]
     fn alt_does_not_reach_the_plain_layer() {
-        assert_eq!(action_for(Key::F, NONE), Some(Action::Fullscreen));
-        assert_eq!(action_for(Key::Space, ALT), None);
+        assert_eq!(action("f"), Some(Action::Fullscreen));
+        assert_eq!(action("alt-space"), None);
     }
 
     #[test]
-    fn shift_is_ignored_and_ctrl_is_not() {
-        assert_eq!(
-            action_for(Key::Questionmark, egui::Modifiers::SHIFT),
-            Some(Action::Help)
-        );
-        assert_eq!(action_for(Key::Q, egui::Modifiers::CTRL), None);
+    fn shift_is_ignored_and_ctrl_and_super_are_not() {
+        let question = Keystroke {
+            modifiers: Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+            key: "?".into(),
+            key_char: Some("?".into()),
+        };
+        assert_eq!(action_for(&question), Some(Action::Help));
+        assert_eq!(action("ctrl-q"), None);
+        assert_eq!(action("super-q"), None);
     }
 
     #[test]
@@ -315,10 +309,19 @@ mod tests {
     }
 
     #[test]
+    fn every_bound_key_is_one_gpui_parses() {
+        for binding in BINDINGS {
+            for key in binding.keys {
+                assert_eq!(Keystroke::parse(key).unwrap().key, *key);
+            }
+        }
+    }
+
+    #[test]
     fn labels_read_like_the_keyboard() {
-        assert_eq!(label(Key::L), "l");
-        assert_eq!(label(Key::ArrowRight), "Right");
-        assert_eq!(label(Key::Questionmark), "?");
-        assert_eq!(label(Key::PageDown), "PageDown");
+        assert_eq!(label("l"), "l");
+        assert_eq!(label("right"), "Right");
+        assert_eq!(label("?"), "?");
+        assert_eq!(label("pagedown"), "PageDown");
     }
 }

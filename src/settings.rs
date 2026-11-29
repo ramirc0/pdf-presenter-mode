@@ -2,7 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
+
+use crate::xdg;
 
 /// How the presenter view arranges its panels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,13 +36,13 @@ pub struct Splits {
     pub rows: f32,
 }
 
-/// Preferences saved with eframe's storage.
+/// Presenter preferences.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// The presenter layout.
     pub layout: Layout,
-    /// How much larger notes are than egui's default text.
+    /// How much larger notes are than the 13-pixel base text.
     pub notes_scale: f32,
     /// The splits of the slides-first layout.
     pub slides_first: Splits,
@@ -64,22 +67,16 @@ impl Default for Settings {
     }
 }
 
-const KEY: &str = "settings";
-
 impl Settings {
-    /// The saved settings, or the defaults if there are none.
-    pub fn load(storage: Option<&dyn eframe::Storage>) -> Self {
-        storage
-            .and_then(|storage| eframe::get_value(storage, KEY))
-            .unwrap_or_default()
-    }
-
-    /// Saves the settings to `storage`.
-    pub fn save(&self, storage: &mut dyn eframe::Storage) {
-        eframe::set_value(storage, KEY, self);
-    }
-
     /// The splits of the current layout.
+    pub fn splits(&self) -> Splits {
+        match self.layout {
+            Layout::SlidesFirst => self.slides_first,
+            Layout::NotesFirst => self.notes_first,
+        }
+    }
+
+    /// The splits of the current layout, to change.
     pub fn splits_mut(&mut self) -> &mut Splits {
         match self.layout {
             Layout::SlidesFirst => &mut self.slides_first,
@@ -87,12 +84,12 @@ impl Settings {
         }
     }
 
-    /// The notes one step larger, up to 5 times egui's default text.
+    /// The notes one step larger, up to 5 times the base text.
     pub fn bigger_notes(&mut self) {
         self.notes_scale = (self.notes_scale * 1.1).min(5.0);
     }
 
-    /// The notes one step smaller, down to 0.75 times egui's default text.
+    /// The notes one step smaller, down to 0.75 times the base text.
     pub fn smaller_notes(&mut self) {
         self.notes_scale = (self.notes_scale / 1.1).max(0.75);
     }
@@ -102,26 +99,10 @@ impl Settings {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Recent(Vec<PathBuf>);
 
-const RECENT: &str = "recent";
-
 /// How many decks [`Recent`] keeps.
 const RECENT_DECKS: usize = 5;
 
 impl Recent {
-    /// The saved decks that still exist, or none.
-    pub fn load(storage: Option<&dyn eframe::Storage>) -> Self {
-        let Self(mut decks) = storage
-            .and_then(|storage| eframe::get_value(storage, RECENT))
-            .unwrap_or_default();
-        decks.retain(|deck| deck.exists());
-        Self(decks)
-    }
-
-    /// Saves the decks to `storage`.
-    pub fn save(&self, storage: &mut dyn eframe::Storage) {
-        eframe::set_value(storage, RECENT, self);
-    }
-
     /// Puts `deck` first, once, and forgets the oldest beyond five.
     pub fn add(&mut self, deck: &Path) {
         let deck = std::fs::canonicalize(deck).unwrap_or_else(|_| deck.to_path_buf());
@@ -131,8 +112,73 @@ impl Recent {
     }
 
     /// The decks, newest first.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the start page, which the gpui-plain and gpui-kit branches add, lists them"
+        )
+    )]
     pub fn decks(&self) -> &[PathBuf] {
         &self.0
+    }
+}
+
+/// What ppm keeps between runs, in `$XDG_DATA_HOME/ppm/settings.json`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Saved {
+    /// The presenter preferences.
+    pub settings: Settings,
+    /// The decks presented last.
+    pub recent: Recent,
+}
+
+impl Saved {
+    /// Where ppm keeps its file.
+    ///
+    /// # Errors
+    ///
+    /// Fails if neither `XDG_DATA_HOME` nor `HOME` is set.
+    pub fn path() -> anyhow::Result<PathBuf> {
+        Ok(xdg::data_home()?.join("ppm").join("settings.json"))
+    }
+
+    /// What `path` holds, without the recent decks that no longer exist.
+    /// A missing file, or one that does not parse, gives the defaults, and the latter warns.
+    pub fn load(path: &Path) -> Self {
+        let mut saved: Self = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|err| {
+                log::warn!("ignoring {}: {err}", path.display());
+                Self::default()
+            }),
+            Err(err) => {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!("cannot read {}: {err}", path.display());
+                }
+                Self::default()
+            }
+        };
+        saved.recent.0.retain(|deck| deck.exists());
+        saved
+    }
+
+    /// Writes the file whole to `path`, through a file beside it that replaces it,
+    /// so a crash midway cannot leave half a file.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the folder cannot be made, or the file cannot be written.
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("cannot create {}", dir.display()))?;
+        }
+        let partial = path.with_extension("json.partial");
+        std::fs::write(&partial, serde_json::to_vec_pretty(self)?)
+            .with_context(|| format!("cannot write {}", partial.display()))?;
+        std::fs::rename(&partial, path)
+            .with_context(|| format!("cannot replace {}", path.display()))
     }
 }
 
@@ -168,35 +214,29 @@ mod tests {
     }
 
     #[test]
-    fn missing_recent_decks_are_forgotten_on_load() {
-        let mut storage = Memory::default();
-        let mut recent = Recent::default();
-        recent.add(Path::new("fixtures/basic.pdf"));
-        recent.add(Path::new("fixtures/gone.pdf"));
-        recent.save(&mut storage);
-        let loaded = Recent::load(Some(&storage));
-        assert_eq!(loaded.decks().len(), 1);
-        assert!(loaded.decks()[0].ends_with("fixtures/basic.pdf"));
+    fn saved_settings_come_back_without_missing_decks() {
+        let dir = std::env::temp_dir().join(format!("ppm-saved-{}", std::process::id()));
+        let path = dir.join("ppm").join("settings.json");
+        let mut saved = Saved::default();
+        saved.settings.layout = Layout::NotesFirst;
+        saved.recent.add(Path::new("fixtures/basic.pdf"));
+        saved.recent.add(Path::new("fixtures/gone.pdf"));
+        saved.save(&path).unwrap();
+        let loaded = Saved::load(&path);
+        assert_eq!(loaded.settings, saved.settings);
+        assert_eq!(loaded.recent.decks().len(), 1);
+        assert!(loaded.recent.decks()[0].ends_with("fixtures/basic.pdf"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Storage in memory, for tests.
-    #[derive(Default)]
-    struct Memory(std::collections::HashMap<String, String>);
-
-    impl eframe::Storage for Memory {
-        fn get_string(&self, key: &str) -> Option<String> {
-            self.0.get(key).cloned()
-        }
-
-        fn set_string(&mut self, key: &str, value: String) {
-            self.0.insert(key.into(), value);
-        }
-
-        fn remove_string(&mut self, key: &str) {
-            self.0.remove(key);
-        }
-
-        fn flush(&mut self) {}
+    #[test]
+    fn a_broken_or_missing_file_gives_the_defaults() {
+        let dir = std::env::temp_dir().join(format!("ppm-broken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(Saved::load(&dir.join("none.json")), Saved::default());
+        std::fs::write(dir.join("broken.json"), "{ not json").unwrap();
+        assert_eq!(Saved::load(&dir.join("broken.json")), Saved::default());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

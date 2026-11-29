@@ -79,8 +79,8 @@
         buildInputs = runtimeLibs ++ (with pkgs; [ fontconfig freetype ]);
         # Bake the dlopened libraries into RUNPATH, so builds run outside this shell.
         RUSTFLAGS = "-C link-arg=-Wl,-rpath,${pkgs.lib.makeLibraryPath runtimeLibs}";
-        # The binary links Nix glibc, so it needs nixGL to load the host's GL driver.
-        CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER = "${nixGLIntel}/bin/nixGLIntel";
+        # The binary links Nix glibc, so it needs nixGL to load the host's Vulkan driver.
+        CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER = "${nixVulkanIntel}/bin/nixVulkanIntel";
       };
     };
 }

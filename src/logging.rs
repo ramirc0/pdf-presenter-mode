@@ -1,23 +1,18 @@
 //! Warnings and errors, printed to stderr and kept in a log file for bug reports,
 //! with ppm's own info lines in the file only.
-//!
-//! eframe reports a failed start, such as a missing GL driver, only through `log`,
-//! so without a logger the app would exit silently with status 0.
 
 use std::fs::{File, TryLockError};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::Context as _;
 
 use crate::xdg;
 
-/// Prints warnings and errors to stderr, copies them and ppm's info lines to the log file
-/// once there is one, and remembers whether eframe logged an error.
+/// Prints warnings and errors to stderr, and copies them and ppm's info lines to the log file
+/// once there is one.
 pub struct Logger {
-    failed: AtomicBool,
     file: OnceLock<LogFile>,
 }
 
@@ -69,12 +64,6 @@ pub fn file() -> Option<&'static Path> {
     LOGGER.file.get().map(|log| log.path.as_path())
 }
 
-/// Whether eframe has logged an error, which is how it reports a failed start.
-/// Other crates' errors, such as a failed paste in egui-winit, do not count.
-pub fn failed() -> bool {
-    LOGGER.failed.load(Ordering::Relaxed)
-}
-
 /// Opens a new `ppm.log` in `dir`, unless another ppm holds `ppm.lock` there.
 fn open_log(dir: &Path) -> anyhow::Result<Option<LogFile>> {
     std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
@@ -106,7 +95,6 @@ fn open_log(dir: &Path) -> anyhow::Result<Option<LogFile>> {
 impl Logger {
     const fn new() -> Self {
         Self {
-            failed: AtomicBool::new(false),
             file: OnceLock::new(),
         }
     }
@@ -125,9 +113,7 @@ impl log::Log for Logger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
         let target = metadata.target();
         match metadata.level() {
-            // egui_commonmark installs image loaders even with its image features off,
-            // so egui_extras would warn on every launch that it has none.
-            log::Level::Error | log::Level::Warn => target != "egui_extras::loaders",
+            log::Level::Error | log::Level::Warn => true,
             log::Level::Info => target == "ppm" || target.starts_with("ppm::"),
             log::Level::Debug | log::Level::Trace => false,
         }
@@ -136,9 +122,6 @@ impl log::Log for Logger {
     fn log(&self, record: &log::Record) {
         if !self.enabled(record.metadata()) {
             return;
-        }
-        if record.level() == log::Level::Error && record.target().starts_with("eframe") {
-            self.failed.store(true, Ordering::Relaxed);
         }
         if record.level() <= log::Level::Warn {
             eprintln!("{}: {}: {}", record.level(), record.target(), record.args());
@@ -177,31 +160,15 @@ mod tests {
     }
 
     #[test]
-    fn an_error_from_eframe_marks_the_run_as_failed() {
-        let log = Logger::new();
-        record(log::Level::Warn, "eframe::native::run", &log);
-        assert!(!log.failed.load(Ordering::Relaxed));
-        record(log::Level::Error, "eframe::native::run", &log);
-        assert!(log.failed.load(Ordering::Relaxed));
-    }
-
-    #[test]
-    fn an_error_from_another_crate_does_not_fail_the_run() {
-        let log = Logger::new();
-        record(log::Level::Error, "egui_winit::clipboard", &log);
-        assert!(!log.failed.load(Ordering::Relaxed));
-    }
-
-    #[test]
     fn info_from_ppm_is_kept_and_from_other_crates_dropped() {
         let log = Logger::new();
         let at = |level, target| log::Metadata::builder().level(level).target(target).build();
         assert!(log.enabled(&at(log::Level::Info, "ppm")));
         assert!(log.enabled(&at(log::Level::Info, "ppm::watch")));
         assert!(!log.enabled(&at(log::Level::Info, "ppmx")));
-        assert!(!log.enabled(&at(log::Level::Info, "eframe::native::run")));
+        assert!(!log.enabled(&at(log::Level::Info, "gpui_wgpu::wgpu_context")));
         assert!(!log.enabled(&at(log::Level::Debug, "ppm")));
-        assert!(log.enabled(&at(log::Level::Warn, "eframe::native::run")));
+        assert!(log.enabled(&at(log::Level::Warn, "gpui_wgpu::wgpu_context")));
     }
 
     #[test]
@@ -213,16 +180,6 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("ppm.log")).unwrap();
         assert!(text.ends_with(" INFO: ppm::deck: message\n"), "{text}");
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn the_image_loader_warning_is_dropped() {
-        let log = Logger::new();
-        let metadata = log::Metadata::builder()
-            .level(log::Level::Warn)
-            .target("egui_extras::loaders")
-            .build();
-        assert!(!log.enabled(&metadata));
     }
 
     #[test]
