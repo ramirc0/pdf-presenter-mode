@@ -9,7 +9,6 @@ use gpui::{
     Render, SharedString, StatefulInteractiveElement, Styled, Window, div, point, px, rgb, size,
 };
 
-use crate::console::Console;
 use crate::links::{Destination, browsable};
 use crate::picture::{self, Picture, seam};
 use crate::screen::Screen;
@@ -303,10 +302,13 @@ fn link_spot(
                 })
         }
         Destination::Web(uri) => match browsable(uri) {
-            Some(url) => spot
-                .cursor_pointer()
-                .tooltip(tip(url.clone()))
-                .on_click(move |_, _, cx| Console::open_url(&url, &stage, cx)),
+            Some(url) => {
+                spot.cursor_pointer()
+                    .tooltip(tip(url.clone()))
+                    .on_click(move |_, _, cx| {
+                        stage.update(cx, |stage, cx| stage.open(url.clone(), cx));
+                    })
+            }
             None => spot.tooltip(tip(format!(
                 "{uri}, not opened: ppm opens only web and mail links"
             ))),
@@ -395,7 +397,7 @@ fn status_bar(stage: &Stage, handle: &Entity<Stage>, warnings: &[String]) -> Sta
         );
     }
     rows.push(status_row(stage).into_any_element());
-    let height = MARGIN * 2.0 + line * rows.len() as f32;
+    let height = status_height(rows.len());
     let element = div()
         .absolute()
         .left_0()
@@ -410,6 +412,11 @@ fn status_bar(stage: &Stage, handle: &Entity<Stage>, warnings: &[String]) -> Sta
         .children(rows)
         .into_any_element();
     StatusBar { height, element }
+}
+
+/// The height of a status bar of `lines` lines.
+fn status_height(lines: usize) -> Pixels {
+    MARGIN * 2.0 + look::BODY * look::STATUS_SCALE * look::LINE_HEIGHT * lines as f32
 }
 
 /// A line that a click copies, cut short to fit, with a hand over it. It shows `shown` and copies `copied`.
@@ -571,4 +578,257 @@ fn shortcuts() -> impl IntoElement {
         .items_center()
         .justify_center()
         .child(table)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::path::Path;
+    use std::rc::Rc;
+
+    use gpui::{Modifiers, Size, TestAppContext, VisualTestContext, WeakEntity};
+
+    use super::*;
+    use crate::clock::Clock;
+    use crate::deck::Deck;
+    use crate::render::place;
+    use crate::settings::Settings;
+    use crate::stage::{self, OpenUrl};
+
+    const VIEWPORT: Size<Pixels> = Size {
+        width: px(1920.0),
+        height: px(1200.0),
+    };
+
+    /// A presenter window on the fixture deck `name`, at `VIEWPORT`, drawn once.
+    fn window(name: &str, cx: &mut TestAppContext) -> (Entity<Stage>, VisualTestContext) {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures")
+            .join(name);
+        let deck = Deck::open(&path, None).unwrap();
+        let (_reload, reloads) = std::sync::mpsc::channel();
+        let (_wake, woken) = futures::channel::mpsc::unbounded();
+        let stage = cx.new(|cx| Stage::new(deck, Settings::default(), reloads, woken, cx));
+        let clock = cx.new(Clock::new);
+        let handle = cx.add_window({
+            let stage = stage.clone();
+            move |window, cx| {
+                Screen::new(
+                    stage::Window::Main,
+                    stage,
+                    WeakEntity::new_invalid(),
+                    clock,
+                    window,
+                    cx,
+                )
+            }
+        });
+        let window = VisualTestContext::from_window(handle.into(), cx);
+        window.simulate_resize(VIEWPORT);
+        window.run_until_parked();
+        (stage, window)
+    }
+
+    /// Where the current slide is, with a status bar of `lines` lines.
+    fn current_slide(
+        stage: &Entity<Stage>,
+        lines: usize,
+        cx: &mut VisualTestContext,
+    ) -> Bounds<Pixels> {
+        stage.read_with(cx, |stage, _| {
+            let body = Bounds::new(
+                point(px(0.0), px(0.0)),
+                size(VIEWPORT.width, VIEWPORT.height - status_height(lines)),
+            );
+            let slide = stage.talk().slide();
+            let panels = Panels::of(stage, body);
+            place(slide, stage.pages()[slide], panels.current, 1.0)
+                .unwrap()
+                .rect
+        })
+    }
+
+    /// The spot `at`, in fractions of `rect`'s size, in window coordinates.
+    fn spot(rect: Bounds<Pixels>, at: (f32, f32)) -> gpui::Point<Pixels> {
+        point(
+            rect.origin.x + rect.size.width * at.0,
+            rect.origin.y + rect.size.height * at.1,
+        )
+    }
+
+    /// The center of link `index` on the current slide at `rect`.
+    fn link(
+        stage: &Entity<Stage>,
+        rect: Bounds<Pixels>,
+        index: usize,
+        cx: &mut VisualTestContext,
+    ) -> gpui::Point<Pixels> {
+        stage.read_with(cx, |stage, _| {
+            let area = stage.links_on(stage.talk().slide())[index].area;
+            spot(
+                rect,
+                (
+                    ((area.x0 + area.x1) / 2.0) as f32,
+                    ((area.y0 + area.y1) / 2.0) as f32,
+                ),
+            )
+        })
+    }
+
+    fn act(stage: &Entity<Stage>, action: Action, cx: &mut VisualTestContext) {
+        stage.update(cx, |stage, cx| {
+            stage.apply(action, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    const NONE: Modifiers = Modifiers {
+        control: false,
+        alt: false,
+        shift: false,
+        platform: false,
+        function: false,
+    };
+
+    /// A spot on the next-slide panel of the slides-first layout.
+    const OFF_SLIDE: gpui::Point<Pixels> = gpui::Point {
+        x: px(1600.0),
+        y: px(250.0),
+    };
+
+    #[gpui::test]
+    fn the_laser_follows_the_mouse_over_the_current_slide(cx: &mut TestAppContext) {
+        let (stage, mut cx) = window("basic.pdf", cx);
+        act(&stage, Action::Laser, &mut cx);
+        let slide = current_slide(&stage, 1, &mut cx);
+        cx.simulate_mouse_move(spot(slide, (0.5, 0.25)), None, NONE);
+        let laser = stage.read_with(&cx, |stage, _| stage.laser()).unwrap();
+        assert!(
+            (laser.x - 0.5).abs() < 1e-3 && (laser.y - 0.25).abs() < 1e-3,
+            "{laser:?}"
+        );
+        cx.simulate_mouse_move(OFF_SLIDE, None, NONE);
+        assert_eq!(stage.read_with(&cx, |stage, _| stage.laser()), None);
+    }
+
+    #[gpui::test]
+    fn a_drag_on_the_current_slide_draws_ink(cx: &mut TestAppContext) {
+        let (stage, mut cx) = window("basic.pdf", cx);
+        act(&stage, Action::Laser, &mut cx);
+        let slide = current_slide(&stage, 1, &mut cx);
+        cx.simulate_mouse_down(spot(slide, (0.2, 0.2)), MouseButton::Left, NONE);
+        cx.simulate_mouse_move(spot(slide, (0.6, 0.4)), MouseButton::Left, NONE);
+        cx.simulate_mouse_up(spot(slide, (0.6, 0.4)), MouseButton::Left, NONE);
+        let ink: Vec<usize> = stage.read_with(&cx, |stage, _| {
+            stage.ink_on(0).map(|s| s.points.len()).collect()
+        });
+        assert_eq!(ink, [2]);
+    }
+
+    #[gpui::test]
+    fn a_drag_from_off_the_slide_draws_nothing(cx: &mut TestAppContext) {
+        let (stage, mut cx) = window("basic.pdf", cx);
+        act(&stage, Action::Laser, &mut cx);
+        let slide = current_slide(&stage, 1, &mut cx);
+        cx.simulate_mouse_down(OFF_SLIDE, MouseButton::Left, NONE);
+        cx.simulate_mouse_move(spot(slide, (0.5, 0.5)), MouseButton::Left, NONE);
+        cx.simulate_mouse_up(spot(slide, (0.5, 0.5)), MouseButton::Left, NONE);
+        assert_eq!(stage.read_with(&cx, |stage, _| stage.ink_on(0).count()), 0);
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_link_goes_to_its_slide(cx: &mut TestAppContext) {
+        let (stage, mut cx) = window("links.pdf", cx);
+        let slide = current_slide(&stage, 1, &mut cx);
+        let at = link(&stage, slide, 0, &mut cx);
+        cx.simulate_click(at, NONE);
+        assert_eq!(stage.read_with(&cx, |stage, _| stage.talk().slide()), 2);
+    }
+
+    /// The URLs a click on link `index` of the links fixture asks to open.
+    fn opened(index: usize, cx: &mut TestAppContext) -> Vec<String> {
+        let (stage, mut cx) = window("links.pdf", cx);
+        let urls = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.update({
+            let urls = urls.clone();
+            |_, cx| {
+                cx.subscribe(&stage, move |_, OpenUrl(url): &OpenUrl, _| {
+                    urls.borrow_mut().push(url.clone());
+                })
+            }
+        });
+        let slide = current_slide(&stage, 1, &mut cx);
+        let at = link(&stage, slide, index, &mut cx);
+        cx.simulate_click(at, NONE);
+        urls.take()
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_web_link_asks_to_open_it(cx: &mut TestAppContext) {
+        assert_eq!(opened(2, cx), ["https://typst.app"]);
+    }
+
+    #[gpui::test]
+    fn a_www_address_opens_over_https(cx: &mut TestAppContext) {
+        assert_eq!(opened(3, cx), ["https://www.example.com"]);
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_file_link_opens_nothing(cx: &mut TestAppContext) {
+        assert!(opened(4, cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn links_do_nothing_while_the_laser_is_on(cx: &mut TestAppContext) {
+        let (stage, mut cx) = window("links.pdf", cx);
+        act(&stage, Action::Laser, &mut cx);
+        let slide = current_slide(&stage, 1, &mut cx);
+        let at = link(&stage, slide, 0, &mut cx);
+        cx.simulate_click(at, NONE);
+        assert_eq!(stage.read_with(&cx, |stage, _| stage.talk().slide()), 0);
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_warning_copies_it(cx: &mut TestAppContext) {
+        let (stage, mut cx) = window("basic.pdf", cx);
+        let warning =
+            String::from("Monitor DP-6 is not connected, so there is no audience window.");
+        stage.update(&mut cx, |stage, cx| {
+            stage.set_monitors(vec![warning.clone()], None, cx)
+        });
+        cx.run_until_parked();
+        // The test app keeps no log file, so the bar holds the warning and the status line.
+        let top = VIEWPORT.height - status_height(2) + MARGIN;
+        cx.simulate_click(point(px(200.0), top + px(4.0)), NONE);
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some(warning.as_str()));
+        assert_eq!(
+            stage.read_with(&cx, |stage, _| stage.notice().map(String::from)),
+            Some("copied".into())
+        );
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_thumbnail_jumps_to_its_slide(cx: &mut TestAppContext) {
+        let (stage, mut cx) = window("basic.pdf", cx);
+        act(&stage, Action::Overview, &mut cx);
+        // Four slides fill two columns and two rows: slide 4 is at the bottom right.
+        let body = VIEWPORT.height - status_height(1);
+        cx.simulate_click(point(VIEWPORT.width * 0.75, body * 0.75), NONE);
+        stage.read_with(&cx, |stage, _| {
+            assert_eq!(stage.talk().slide(), 3);
+            assert_eq!(stage.talk().overview(), None);
+        });
+    }
+
+    #[gpui::test]
+    fn a_drag_on_the_seam_moves_it(cx: &mut TestAppContext) {
+        let (stage, mut cx) = window("basic.pdf", cx);
+        let seam = VIEWPORT.width * 0.65;
+        cx.simulate_mouse_down(point(seam, px(600.0)), MouseButton::Left, NONE);
+        cx.simulate_mouse_move(point(px(960.0), px(600.0)), MouseButton::Left, NONE);
+        cx.simulate_mouse_up(point(px(960.0), px(600.0)), MouseButton::Left, NONE);
+        let columns = stage.read_with(&cx, |stage, _| stage.talk().settings().splits().columns);
+        assert!((columns - 0.5).abs() < 1e-3, "{columns}");
+    }
 }

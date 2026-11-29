@@ -16,7 +16,7 @@ use crate::monitors::{Monitor, audience_monitor, names_of, next_audience_monitor
 use crate::outputs::{Outputs, display_uuid};
 use crate::screen::Screen;
 use crate::settings::Saved;
-use crate::stage::{self, SettingsChanged, Stage};
+use crate::stage::{self, OpenUrl, SettingsChanged, Stage};
 use crate::talk::{Action, Outcome};
 use crate::watch;
 
@@ -165,6 +165,9 @@ impl Console {
                     console.save();
                 },
             );
+            let opening = cx.subscribe(&stage, |_, _, OpenUrl(url): &OpenUrl, _| {
+                open_in_browser(url);
+            });
             let monitors = outputs.monitors();
             Console {
                 stage,
@@ -183,7 +186,7 @@ impl Console {
                 presenter: None,
                 presenter_on: None,
                 audience: None,
-                _subscriptions: vec![saving],
+                _subscriptions: vec![saving, opening],
             }
         });
         console.update(cx, |console, _| console.save());
@@ -240,28 +243,6 @@ impl Console {
         }
         if matches!(action, Action::Swap | Action::Laser) {
             self.hide_pointers(cx);
-        }
-    }
-
-    /// Opens `url` in the default browser, and says so in `stage`'s status bar.
-    pub fn open_url(url: &str, stage: &Entity<Stage>, cx: &mut App) {
-        log::info!("opening {url}");
-        stage.update(cx, |stage, cx| {
-            stage.show_notice(format!("opened {url}"), cx)
-        });
-        let mut command = xdg_open(url);
-        let url = url.to_string();
-        // A thread waits for it, so it leaves no zombie behind.
-        let waited =
-            std::thread::Builder::new()
-                .name("xdg-open".into())
-                .spawn(move || match command.status() {
-                    Ok(status) if status.success() => {}
-                    Ok(status) => log::warn!("xdg-open {url} failed: {status}"),
-                    Err(err) => log::warn!("cannot run xdg-open: {err}"),
-                });
-        if let Err(err) = waited {
-            log::warn!("cannot start xdg-open: {err}");
         }
     }
 
@@ -504,6 +485,24 @@ fn close(handle: WindowHandle<Screen>, cx: &mut App) {
     cx.defer(move |cx| {
         let _ = handle.update(cx, |_, window, _| window.remove_window());
     });
+}
+
+/// Opens `url` in the default browser.
+fn open_in_browser(url: &str) {
+    log::info!("opening {url}");
+    let mut command = xdg_open(url);
+    let url = url.to_string();
+    // A thread waits for it, so it leaves no zombie behind.
+    let waited = std::thread::Builder::new()
+        .name("xdg-open".into())
+        .spawn(move || match command.status() {
+            Ok(status) if status.success() => {}
+            Ok(status) => log::warn!("xdg-open {url} failed: {status}"),
+            Err(err) => log::warn!("cannot run xdg-open: {err}"),
+        });
+    if let Err(err) = waited {
+        log::warn!("cannot start xdg-open: {err}");
+    }
 }
 
 /// The command that opens `url` in the default browser, without nixGL's variables.

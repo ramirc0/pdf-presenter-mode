@@ -37,6 +37,9 @@ pub enum View {
 /// The presenter preferences changed. The console saves them.
 pub struct SettingsChanged(pub Settings);
 
+/// A web or mail link was clicked. The console opens it in the browser.
+pub struct OpenUrl(pub String);
+
 /// A seam between panels of the presenter view, which a drag moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seam {
@@ -100,6 +103,7 @@ pub struct Stage {
 }
 
 impl EventEmitter<SettingsChanged> for Stage {}
+impl EventEmitter<OpenUrl> for Stage {}
 
 impl Stage {
     /// Presents `deck` from the first slide, with the presenter view arranged by `settings`.
@@ -338,6 +342,12 @@ impl Stage {
         }
         warnings.extend_from_slice(&self.missing);
         warnings
+    }
+
+    /// Asks for `url` to open in the browser, and says so in the status bar.
+    pub fn open(&mut self, url: String, cx: &mut Context<Self>) {
+        self.show_notice(format!("opened {url}"), cx);
+        cx.emit(OpenUrl(url));
     }
 
     /// Shows `text` at the end of the status bar for a moment.
