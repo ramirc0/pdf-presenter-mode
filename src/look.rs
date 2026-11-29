@@ -70,7 +70,7 @@ pub const LINE_HEIGHT: f32 = 1.3;
 pub const PAGE_TEXT: Pixels = px(17.5);
 
 /// Styles gpui-kit's widgets in ppm's look: its dark theme, with square corners, no focus ring,
-/// and ProggyForever at the start page's size.
+/// and ProggyForever at the start page's size, for code too.
 pub fn style_kit(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
     let theme = Theme::global_mut(cx);
@@ -81,4 +81,8 @@ pub fn style_kit(cx: &mut App) {
     theme.window_radius = px(0.0);
     theme.shadow = false;
     theme.focus_ring = false;
+    // ProggyForever is monospaced already, and the kit's default mono font may be missing.
+    theme.mono_font_family = fonts::FAMILY.into();
+    // The base layer, which draws text views and scrollbars, takes the edits only through this.
+    Theme::sync_base(cx);
 }

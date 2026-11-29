@@ -15,6 +15,8 @@ It follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and ppm use
 - The start page draws with gpui-kit's widgets, in its dark colors.
 - Identify shows the names on overlays, so the start page keeps the keyboard.
 - Enter in a timer field starts the talk, as it does in the deck field.
+- The notes render through gpui-kit, and each slide's notes start scrolled to the top.
+  Strong and emphasized words look like the rest, since the interface font has no bold or italic.
 
 ### Fixed
 

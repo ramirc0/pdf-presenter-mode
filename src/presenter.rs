@@ -9,6 +9,8 @@ use gpui::{
     Render, SharedString, StatefulInteractiveElement, Styled, Window, div, point, px, rgb, size,
 };
 
+use gpui_component::text::TextView;
+
 use crate::links::{Destination, browsable};
 use crate::picture::{self, Picture, seam};
 use crate::screen::Screen;
@@ -64,7 +66,7 @@ pub fn view(screen: &mut Screen, window: &mut Window, cx: &mut Context<Screen>) 
             overlays.push(current_slide(stage, &handle, now.rect).into_any_element());
             current = Some(now.rect);
         }
-        overlays.push(notes(stage, panels.notes).into_any_element());
+        overlays.push(notes(stage, &handle, panels.notes).into_any_element());
         pictures.extend(now);
         pictures.extend(next);
     }
@@ -338,24 +340,37 @@ impl Render for Tip {
     }
 }
 
-/// The notes of the current slide, over `rect`.
-fn notes(stage: &Stage, rect: Bounds<Pixels>) -> impl IntoElement {
-    let note = stage
-        .notes()
-        .on_page(stage.talk().slide())
-        .unwrap_or_default();
+/// The notes of the current slide of `stage`, through `handle`, over `rect`: Markdown through
+/// gpui-kit, unless the notes file turns it off. They scroll, and web and mail links open.
+fn notes(stage: &Stage, handle: &Entity<Stage>, rect: Bounds<Pixels>) -> impl IntoElement {
+    let slide = stage.talk().slide();
+    let note = stage.notes().on_page(slide).unwrap_or_default();
     let text_size = look::BODY * stage.talk().settings().notes_scale;
+    let shown = if stage.notes().plain_text {
+        SharedString::from(note.to_owned()).into_any_element()
+    } else {
+        let stage = handle.clone();
+        TextView::markdown("note", note.to_owned())
+            .on_link_click(move |target, _, _, cx| {
+                if let Some(url) = browsable(target) {
+                    stage.update(cx, |stage, cx| stage.open(url, cx));
+                }
+            })
+            .into_any_element()
+    };
     div()
+        // Each slide's notes keep their own scroll, which starts at the top.
+        .id(("notes", slide))
         .absolute()
         .left(rect.origin.x)
         .top(rect.origin.y)
         .w(rect.size.width)
         .h(rect.size.height)
-        .overflow_hidden()
+        .overflow_y_scroll()
         .text_size(text_size)
         .line_height(text_size * look::LINE_HEIGHT)
         .text_color(look::notes())
-        .child(SharedString::from(note.to_string()))
+        .child(shown)
 }
 
 /// The status bar and its height. Its height comes from its line count, so the slides above it
@@ -591,6 +606,7 @@ mod tests {
     use super::*;
     use crate::clock::Clock;
     use crate::deck::Deck;
+    use crate::pdfpc::Notes;
     use crate::render::place;
     use crate::settings::Settings;
     use crate::stage::{self, OpenUrl};
@@ -600,12 +616,23 @@ mod tests {
         height: px(1200.0),
     };
 
-    /// A presenter window on the fixture deck `name`, at `VIEWPORT`, drawn once.
-    fn window(name: &str, cx: &mut TestAppContext) -> (Entity<Stage>, VisualTestContext) {
+    /// The fixture deck `name`.
+    fn fixture(name: &str) -> Deck {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("fixtures")
             .join(name);
-        let deck = Deck::open(&path, None).unwrap();
+        Deck::open(&path, None).unwrap()
+    }
+
+    /// A presenter window on the fixture deck `name`, at `VIEWPORT`, drawn once.
+    fn window(name: &str, cx: &mut TestAppContext) -> (Entity<Stage>, VisualTestContext) {
+        window_on(fixture(name), cx)
+    }
+
+    /// A presenter window on `deck`, at `VIEWPORT`, drawn once.
+    fn window_on(deck: Deck, cx: &mut TestAppContext) -> (Entity<Stage>, VisualTestContext) {
+        // gpui-kit's notes need its globals.
+        cx.update(gpui_component::init);
         let (_reload, reloads) = std::sync::mpsc::channel();
         let (_wake, woken) = futures::channel::mpsc::unbounded();
         let stage = cx.new(|cx| Stage::new(deck, Settings::default(), reloads, woken, cx));
@@ -745,22 +772,50 @@ mod tests {
         assert_eq!(stage.read_with(&cx, |stage, _| stage.talk().slide()), 2);
     }
 
-    /// The URLs a click on link `index` of the links fixture asks to open.
-    fn opened(index: usize, cx: &mut TestAppContext) -> Vec<String> {
-        let (stage, mut cx) = window("links.pdf", cx);
+    /// The URLs that `stage` asks to open from now on, while the subscription lasts.
+    fn record_urls(
+        stage: &Entity<Stage>,
+        cx: &mut VisualTestContext,
+    ) -> (gpui::Subscription, Rc<RefCell<Vec<String>>>) {
         let urls = Rc::new(RefCell::new(Vec::new()));
-        let _subscription = cx.update({
+        let subscription = cx.update({
             let urls = urls.clone();
             |_, cx| {
-                cx.subscribe(&stage, move |_, OpenUrl(url): &OpenUrl, _| {
+                cx.subscribe(stage, move |_, OpenUrl(url): &OpenUrl, _| {
                     urls.borrow_mut().push(url.clone());
                 })
             }
         });
+        (subscription, urls)
+    }
+
+    /// The URLs a click on link `index` of the links fixture asks to open.
+    fn opened(index: usize, cx: &mut TestAppContext) -> Vec<String> {
+        let (stage, mut cx) = window("links.pdf", cx);
+        let (_subscription, urls) = record_urls(&stage, &mut cx);
         let slide = current_slide(&stage, 1, &mut cx);
         let at = link(&stage, slide, index, &mut cx);
         cx.simulate_click(at, NONE);
         urls.take()
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_link_in_the_notes_asks_to_open_it(cx: &mut TestAppContext) {
+        let mut deck = fixture("basic.pdf");
+        let note = br#"{"pages": [{"idx": 0, "note": "[typst](https://typst.app), and more"}]}"#;
+        deck.notes = Notes::from_pdfpc(note).unwrap();
+        let (stage, mut cx) = window_on(deck, cx);
+        let (_subscription, urls) = record_urls(&stage, &mut cx);
+        let notes = stage.read_with(&cx, |stage, _| {
+            let body = Bounds::new(
+                point(px(0.0), px(0.0)),
+                size(VIEWPORT.width, VIEWPORT.height - status_height(1)),
+            );
+            Panels::of(stage, body).notes
+        });
+        // The link is the note's first word, at the panel's top left.
+        cx.simulate_click(notes.origin + point(px(4.0), px(4.0)), NONE);
+        assert_eq!(*urls.borrow(), ["https://typst.app"]);
     }
 
     #[gpui::test]
