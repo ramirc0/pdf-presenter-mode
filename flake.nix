@@ -16,8 +16,9 @@
       pkgs = nixpkgs.legacyPackages.${system};
       nixGLIntel = nixgl.packages.${system}.nixGLIntel;
       nixVulkanIntel = nixgl.packages.${system}.nixVulkanIntel;
-      # winit and glutin dlopen these at run time, and rfd dlopens libdbus for the file chooser.
-      # gpui's wgpu dlopens libvulkan, which nixVulkanIntel does not put on the library path.
+      # gpui dlopens libwayland-client, libvulkan, and libEGL for its GL fallback.
+      # nixVulkanIntel does not put libvulkan on the library path.
+      # rfd, for the start page's file chooser, dlopens libdbus.
       runtimeLibs = with pkgs; [
         dbus
         libGL
@@ -28,12 +29,19 @@
       cargoToml = pkgs.lib.importTOML ./Cargo.toml;
     in
     {
-      # GL needs the host's driver: wrap with nixGL outside NixOS.
+      # Vulkan needs the host's driver: wrap with nixGL's nixVulkanIntel outside NixOS.
       packages.${system}.default = pkgs.rustPlatform.buildRustPackage {
         pname = cargoToml.package.name;
         inherit (cargoToml.package) version;
         src = pkgs.lib.cleanSource ./.;
         cargoLock.lockFile = ./Cargo.lock;
+        # gpui links these.
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = with pkgs; [
+          fontconfig
+          freetype
+          libxkbcommon
+        ];
         # The binary embeds ProggyForever, whose MIT license must travel with it.
         # An absolute Exec lets home-manager's nixGL wrap point the entry at its wrapper.
         postInstall = ''
