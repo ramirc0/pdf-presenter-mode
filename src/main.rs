@@ -21,6 +21,11 @@ mod presenter;
 mod render;
 mod screen;
 mod settings;
+#[allow(
+    dead_code,
+    reason = "the start page, which the gpui-plain and gpui-kit branches each add, calls it"
+)]
+mod setup;
 mod stage;
 mod talk;
 mod timer;
