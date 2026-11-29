@@ -30,6 +30,8 @@ image = { version = "0.25", default-features = false }
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 log = "0.4.35"
 raw-window-handle = "0.6"
+# gpui's own file chooser speaks only to the portal. rfd falls back to zenity without one.
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 # gpui names displays only by a hash of their connector, so outputs.rs hashes the same way.

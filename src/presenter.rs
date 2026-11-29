@@ -4,11 +4,12 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, AppContext, Bounds, ClipboardItem, Context, CursorStyle, Entity,
-    InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, PaintQuad, ParentElement, Pixels,
-    Render, SharedString, StatefulInteractiveElement, Styled, Window, div, point, px, rgb, size,
+    AnyElement, Bounds, ClipboardItem, Context, CursorStyle, Entity, InteractiveElement,
+    IntoElement, MouseButton, MouseMoveEvent, PaintQuad, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, point, px, rgb, size,
 };
 
+use crate::controls::tip;
 use crate::links::{Destination, browsable};
 use crate::picture::{self, Picture, seam};
 use crate::screen::Screen;
@@ -316,28 +317,6 @@ fn link_spot(
     }
 }
 
-/// A tooltip that says `text`.
-fn tip(text: String) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
-    let text = SharedString::from(text);
-    move |_, cx| cx.new(|_| Tip(text.clone())).into()
-}
-
-/// The text of a tooltip.
-struct Tip(SharedString);
-
-impl Render for Tip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .bg(rgb(0x1b1b1b))
-            .border_1()
-            .border_color(look::seam())
-            .px(px(6.0))
-            .py(px(2.0))
-            .text_color(look::strong())
-            .child(self.0.clone())
-    }
-}
-
 /// The notes of the current slide, over `rect`.
 fn notes(stage: &Stage, rect: Bounds<Pixels>) -> impl IntoElement {
     let note = stage
@@ -586,7 +565,7 @@ mod tests {
     use std::path::Path;
     use std::rc::Rc;
 
-    use gpui::{Modifiers, Size, TestAppContext, VisualTestContext, WeakEntity};
+    use gpui::{AppContext as _, Modifiers, Size, TestAppContext, VisualTestContext, WeakEntity};
 
     use super::*;
     use crate::clock::Clock;

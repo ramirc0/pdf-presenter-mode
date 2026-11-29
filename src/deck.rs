@@ -21,6 +21,7 @@ pub struct PageSize {
 }
 
 /// A parsed PDF, the size of each of its pages, and its speaker notes.
+#[derive(Clone)]
 pub struct Deck {
     /// The parsed document, shared with the render worker.
     pub pdf: Arc<Pdf>,

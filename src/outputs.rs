@@ -3,7 +3,9 @@
 //! gpui exposes a display's connector name only as a hash, and divides its size by the integer
 //! output scale. `xdg_output` gives the names and the true layout.
 
-use gpui::{Bounds, point, px, size};
+use std::rc::Rc;
+
+use gpui::{App, Bounds, PlatformDisplay, point, px, size};
 use uuid::Uuid;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_output::{self, WlOutput};
@@ -86,8 +88,25 @@ impl Outputs {
 }
 
 /// The hash gpui's Wayland displays report as their `uuid` for the connector `name`.
-pub fn display_uuid(name: &str) -> Uuid {
+fn display_uuid(name: &str) -> Uuid {
     Uuid::new_v5(&Uuid::NAMESPACE_DNS, name.as_bytes())
+}
+
+/// gpui's display for the monitor called `name`, matched by the hash gpui reports.
+pub fn display_named(name: &str, cx: &App) -> Option<Rc<dyn PlatformDisplay>> {
+    let uuid = display_uuid(name);
+    cx.displays()
+        .into_iter()
+        .find(|display| display.uuid().ok() == Some(uuid))
+}
+
+/// The name of the monitor among `monitors` behind gpui's `display`.
+pub fn name_of(display: &dyn PlatformDisplay, monitors: &[Monitor]) -> Option<String> {
+    let uuid = display.uuid().ok()?;
+    monitors
+        .iter()
+        .find(|monitor| display_uuid(&monitor.name) == uuid)
+        .map(|monitor| monitor.name.clone())
 }
 
 impl State {

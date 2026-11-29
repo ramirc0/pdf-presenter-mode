@@ -13,7 +13,7 @@ use crate::clock::Clock;
 use crate::deck::Deck;
 use crate::launch::{Launch, Projector};
 use crate::monitors::{Monitor, audience_monitor, names_of, next_audience_monitor};
-use crate::outputs::{Outputs, display_uuid};
+use crate::outputs::{Outputs, display_named, name_of};
 use crate::screen::Screen;
 use crate::settings::Saved;
 use crate::stage::{self, OpenUrl, SettingsChanged, Stage};
@@ -290,23 +290,6 @@ impl Console {
         self.checked = names;
     }
 
-    /// gpui's display for the monitor called `name`, matched by the hash gpui reports.
-    fn display_named(name: &str, cx: &App) -> Option<Rc<dyn PlatformDisplay>> {
-        let uuid = display_uuid(name);
-        cx.displays()
-            .into_iter()
-            .find(|display| display.uuid().ok() == Some(uuid))
-    }
-
-    /// The name of the monitor behind gpui's `display`.
-    fn name_of(&self, display: &dyn PlatformDisplay) -> Option<String> {
-        let uuid = display.uuid().ok()?;
-        self.monitors
-            .iter()
-            .find(|monitor| display_uuid(&monitor.name) == uuid)
-            .map(|monitor| monitor.name.clone())
-    }
-
     /// Opens the presenter window: fullscreen on its monitor if one was asked for and is there,
     /// else as a normal window.
     fn open_presenter(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
@@ -314,7 +297,7 @@ impl Console {
             .placement
             .presenter
             .as_deref()
-            .and_then(|name| Self::display_named(name, cx));
+            .and_then(|name| display_named(name, cx));
         let bounds = match &display {
             Some(display) => WindowBounds::Fullscreen(display.bounds()),
             None => WindowBounds::Windowed(Bounds::centered(
@@ -335,7 +318,7 @@ impl Console {
                         let display = window.display(cx);
                         let _ = console.update(cx, |console, _| {
                             console.placement.presenter_at =
-                                display.and_then(|display| console.name_of(&*display));
+                                display.and_then(|display| name_of(&*display, &console.monitors));
                         });
                     }
                 })
@@ -385,7 +368,7 @@ impl Console {
         };
         let display = match self.placement.projector {
             Projector::Windowed => None,
-            Projector::Monitor { .. } => match Self::display_named(&place, cx) {
+            Projector::Monitor { .. } => match display_named(&place, cx) {
                 Some(display) => Some(display),
                 None => {
                     log::warn!("gpui has no display for {place} yet");
@@ -460,7 +443,7 @@ impl Console {
 }
 
 /// The options of a window titled `title`, at `bounds`, on `display` if it has one.
-fn window_options(
+pub fn window_options(
     title: &'static str,
     bounds: WindowBounds,
     display: Option<&Rc<dyn PlatformDisplay>>,

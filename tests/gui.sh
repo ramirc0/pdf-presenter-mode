@@ -112,6 +112,41 @@ expect "--presenter puts the presenter fullscreen there" "HEADLESS-1 fullscreen"
 expect "the audience skips the presenter's monitor" "$second fullscreen"
 pkill -x -P "$$" ppm; sleep 0.5
 
+# Without a deck, the start page asks for one. Typing a path and Enter starts the talk.
+swaymsg focus output HEADLESS-1 >/dev/null
+nixVulkanIntel "$ppm" >> "$work/ppm.log" 2>&1 &
+expect "the start page opens without an audience" "none"
+expect "the start page is a normal window" "HEADLESS-1" presenter
+expect "the start page lets the screen sleep" "none" inhibitor
+wtype -s 300 "$root/fixtures/basic.pdf"
+wtype -s 100 -P Return -s 50 -p Return
+expect "Enter starts the talk with the presenter where the page was" "HEADLESS-1 fullscreen" presenter
+expect "Enter starts the talk with the audience outside" "$second fullscreen"
+expect "the talk keeps the screen awake" "enabled" inhibitor
+pkill -x -P "$$" ppm; sleep 0.5
+
+# A path copied in another app pastes into the start page.
+nixVulkanIntel "$ppm" >> "$work/ppm.log" 2>&1 &
+expect "the start page opens again" "none"
+wl-copy --foreground "$root/fixtures/basic.pdf" &
+copier=$!
+wtype -s 300 -M ctrl -P v -s 50 -p v -m ctrl
+wtype -s 100 -P Return -s 50 -p Return
+expect "a pasted path starts the talk" "$second fullscreen"
+kill "$copier"
+pkill -x -P "$$" ppm; sleep 0.5
+
+# A deck that fails on the command line opens the start page, which keeps the flags.
+# A good path there starts the talk.
+nixVulkanIntel "$ppm" "$root/fixtures/truncated.pdf" --presenter HEADLESS-1 >> "$work/ppm.log" 2>&1 &
+expect "a broken deck opens the start page" "none"
+wtype -s 300 -M ctrl -P a -s 50 -p a -m ctrl
+wtype -s 100 "$root/fixtures/basic.pdf"
+wtype -s 100 -P Return -s 50 -p Return
+expect "the start page keeps --presenter" "HEADLESS-1 fullscreen" presenter
+expect "a good path on that page starts the talk" "$second fullscreen"
+pkill -x -P "$$" ppm; sleep 0.5
+
 # Alt+m moves the audience along the monitors, past the presenter's.
 swaymsg create_output >/dev/null
 third=$(swaymsg -t get_outputs -r | jq -r '.[-1].name')

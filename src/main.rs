@@ -4,9 +4,12 @@ mod audience;
 mod awake;
 mod clock;
 mod console;
+mod controls;
 mod deck;
 mod desktop;
+mod field;
 mod fonts;
+mod identify;
 mod keys;
 mod launch;
 mod links;
@@ -21,12 +24,9 @@ mod presenter;
 mod render;
 mod screen;
 mod settings;
-#[allow(
-    dead_code,
-    reason = "the start page, which the gpui-plain and gpui-kit branches each add, calls it"
-)]
 mod setup;
 mod stage;
+mod start_page;
 mod talk;
 mod timer;
 mod watch;
@@ -38,9 +38,13 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use clap::Parser;
+use gpui::App;
 
 use crate::console::Console;
+use crate::deck::Deck;
 use crate::launch::{Launch, Projector};
+use crate::setup::Setup;
+use crate::start_page::{StartPage, StartTalk};
 use crate::timer::{Countdown, Goal};
 
 /// Present a PDF slide deck.
@@ -90,47 +94,57 @@ fn main() -> anyhow::Result<()> {
     if cli.presenter.is_some() && cli.presenter == cli.audience {
         anyhow::bail!("--audience and --presenter name the same monitor");
     }
-    let Some(deck) = cli.deck else {
-        anyhow::bail!("give the PDF to present: ppm DECK");
-    };
     logging::keep_file();
     log::info!(
         "ppm {}, arguments {:?}",
         env!("CARGO_PKG_VERSION"),
         std::env::args().skip(1).collect::<Vec<_>>()
     );
-    let countdown = cli
-        .end_time
-        .map(Goal::EndsAt)
-        .or(cli
-            .duration
-            .map(|minutes| Goal::Length(Duration::from_secs(minutes * 60))))
-        .map_or(Countdown::FromNotes, Countdown::Fixed);
-    let audience = if cli.windowed_audience {
-        Projector::Windowed
-    } else {
-        Projector::Monitor {
-            requested: cli.audience,
+    let first = match cli.deck {
+        Some(deck) => {
+            let countdown = cli
+                .end_time
+                .map(Goal::EndsAt)
+                .or(cli
+                    .duration
+                    .map(|minutes| Goal::Length(Duration::from_secs(minutes * 60))))
+                .map_or(Countdown::FromNotes, Countdown::Fixed);
+            let audience = if cli.windowed_audience {
+                Projector::Windowed
+            } else {
+                Projector::Monitor {
+                    requested: cli.audience,
+                }
+            };
+            let launch = Launch {
+                deck,
+                notes: cli.notes,
+                audience,
+                presenter: cli.presenter,
+                countdown,
+            };
+            match launch.open() {
+                Ok(deck) => First::Talk(launch, deck),
+                // Started from a file manager, ppm has no terminal to show the error in.
+                Err(err) => {
+                    log::warn!("{err:#}");
+                    First::Page(Setup::retry(&launch, format!("{err:#}")))
+                }
+            }
         }
+        None => First::Page(Setup::default()),
     };
-    let launch = Launch {
-        deck,
-        notes: cli.notes,
-        audience,
-        presenter: cli.presenter,
-        countdown,
-    };
-    let deck = launch.open()?;
     // Set if the talk cannot start. gpui's run returns once the app quits.
     let failed: Rc<RefCell<Option<anyhow::Error>>> = Rc::default();
     gpui_platform::application().run({
         let failed = failed.clone();
         move |cx| {
-            let started = fonts::install(cx).and_then(|()| Console::start(launch, deck, cx));
+            let started = fonts::install(cx).and_then(|()| match first {
+                First::Talk(launch, deck) => Console::start(launch, deck, cx).map(drop),
+                First::Page(setup) => show_start_page(setup, failed.clone(), cx),
+            });
             if let Err(err) = started {
-                log::error!("{err:#}");
-                *failed.borrow_mut() = Some(err);
-                cx.quit();
+                fail(err, &failed, cx);
             }
         }
     });
@@ -141,4 +155,43 @@ fn main() -> anyhow::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// What ppm shows first.
+enum First {
+    /// The talk, on its opened deck.
+    Talk(Launch, Deck),
+    /// The start page, with these choices.
+    Page(Setup),
+}
+
+/// Opens the start page on `setup`. Once the speaker starts the talk there, the talk opens and
+/// the page closes. If the talk cannot open, `failed` keeps why and ppm quits.
+fn show_start_page(
+    setup: Setup,
+    failed: Rc<RefCell<Option<anyhow::Error>>>,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    let page = StartPage::open(setup, cx)?;
+    cx.subscribe(
+        &page.entity(cx)?,
+        move |_, StartTalk { launch, deck }: &StartTalk, cx| {
+            match Console::start(launch.clone(), deck.clone(), cx) {
+                // The talk opened first, so closing the page leaves a window and ppm runs on.
+                Ok(_) => {
+                    let _ = page.update(cx, |_, window, _| window.remove_window());
+                }
+                Err(err) => fail(err, &failed, cx),
+            }
+        },
+    )
+    .detach();
+    Ok(())
+}
+
+/// Logs `err`, keeps it in `failed` for `main` to return, and quits.
+fn fail(err: anyhow::Error, failed: &RefCell<Option<anyhow::Error>>, cx: &mut App) {
+    log::error!("{err:#}");
+    *failed.borrow_mut() = Some(err);
+    cx.quit();
 }

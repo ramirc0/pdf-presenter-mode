@@ -54,6 +54,46 @@ pub fn halo() -> Hsla {
     halo
 }
 
+/// The start page's background.
+pub fn panel() -> Rgba {
+    rgb(0x1b1b1b)
+}
+
+/// The inside of a text field.
+pub fn field() -> Rgba {
+    rgb(0x0a0a0a)
+}
+
+/// A button, a drop-down list, or a monitor on the map.
+pub fn control() -> Rgba {
+    rgb(0x3c3c3c)
+}
+
+/// A control under the mouse.
+pub fn hovered() -> Rgba {
+    rgb(0x464646)
+}
+
+/// The outline of a control under the mouse.
+pub fn hovered_edge() -> Rgba {
+    rgb(0x969696)
+}
+
+/// Text on a control or in a field.
+pub fn control_text() -> Rgba {
+    rgb(0xb4b4b4)
+}
+
+/// The text cursor, and the outline of what has the keyboard focus.
+pub fn focus() -> Rgba {
+    rgb(0xc0deff)
+}
+
+/// Links to click, such as the recent decks.
+pub fn link() -> Rgba {
+    rgb(0x5aaaff)
+}
+
 /// The size of body text, egui's default.
 pub const BODY: Pixels = px(12.5);
 
