@@ -16,6 +16,7 @@ mod links;
 mod logging;
 mod look;
 mod monitors;
+mod notes;
 mod outputs;
 mod overview;
 mod pdfpc;

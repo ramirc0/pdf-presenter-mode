@@ -14,6 +14,8 @@ It follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and ppm use
 - A monitor plugged in or out is seen at once, without the one-second poll.
 - Identify shows the names on overlays, so the start page keeps the keyboard.
 - Enter in a timer field starts the talk, as it does in the deck field.
+- Emphasis in the notes is underlined, since the interface font has no italic.
+- Each slide's notes start scrolled to the top.
 
 ### Fixed
 

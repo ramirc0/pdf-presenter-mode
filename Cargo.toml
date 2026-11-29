@@ -29,6 +29,8 @@ hayro = "0.9"
 image = { version = "0.25", default-features = false }
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 log = "0.4.35"
+# Renders the notes' Markdown. gpui has no Markdown of its own, and zed's is GPL and unpublished.
+pulldown-cmark = { version = "0.13", default-features = false }
 raw-window-handle = "0.6"
 # gpui's own file chooser speaks only to the portal. rfd falls back to zenity without one.
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
