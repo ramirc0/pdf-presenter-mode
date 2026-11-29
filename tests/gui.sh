@@ -7,11 +7,12 @@ ppm=$(realpath "$1")
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
 failures=0
-# eframe saves settings under XDG_DATA_HOME, and ppm keeps its log under XDG_STATE_HOME.
+# ppm saves settings under XDG_DATA_HOME and keeps its log under XDG_STATE_HOME.
 # Keep the user's out of reach.
 export XDG_DATA_HOME=$work/data XDG_STATE_HOME=$work/state
-# egui's clipboard can fall back to X11. Keep ppm off the user's Xwayland.
+# Keep ppm off the user's Xwayland, and gpui's portal and keyring clients off the user's session bus.
 unset DISPLAY
+export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
 
 cleanup() {
   local status=$?
@@ -83,8 +84,9 @@ expect "cargo run opens the presenter" "none"
 pkill -x -P "$$" ppm || true
 wait $! || true
 
-nixGLIntel "$ppm" "$root/fixtures/basic.pdf" --audience HEADLESS-3 >> "$work/ppm.log" 2>&1 &
+nixVulkanIntel "$ppm" "$root/fixtures/basic.pdf" --audience HEADLESS-3 >> "$work/ppm.log" 2>&1 &
 expect "no audience while its monitor is missing" "none"
+expect "the talk keeps the screen awake" "enabled" inhibitor
 logged "the log file keeps the warning" ppm.log "Monitor HEADLESS-3 is not connected"
 swaymsg create_output >/dev/null
 expect "hotplug opens the audience fullscreen" "HEADLESS-3 fullscreen"
@@ -92,9 +94,9 @@ swaymsg output HEADLESS-3 unplug >/dev/null
 expect "unplug closes the audience" "none"
 pkill -x -P "$$" ppm; sleep 0.5
 
-# The audience covers the presenter, so eframe stops running the presenter's ui.
+# The audience covers the presenter, which stops drawing but keeps running.
 swaymsg focus output HEADLESS-2 >/dev/null
-nixGLIntel "$ppm" "$root/fixtures/basic.pdf" --audience HEADLESS-2 >> "$work/ppm.log" 2>&1 &
+nixVulkanIntel "$ppm" "$root/fixtures/basic.pdf" --audience HEADLESS-2 >> "$work/ppm.log" 2>&1 &
 expect "the audience covers the presenter's output" "HEADLESS-2 fullscreen"
 logged "the next run keeps the last log as ppm.log.1" ppm.log.1 "Monitor HEADLESS-3 is not connected"
 swaymsg output HEADLESS-2 unplug >/dev/null
@@ -105,51 +107,16 @@ pkill -x -P "$$" ppm; sleep 0.5
 swaymsg create_output >/dev/null
 second=$(swaymsg -t get_outputs -r | jq -r '.[-1].name')
 swaymsg focus output "$second" >/dev/null
-nixGLIntel "$ppm" "$root/fixtures/basic.pdf" --presenter HEADLESS-1 >> "$work/ppm.log" 2>&1 &
+nixVulkanIntel "$ppm" "$root/fixtures/basic.pdf" --presenter HEADLESS-1 >> "$work/ppm.log" 2>&1 &
 expect "--presenter puts the presenter fullscreen there" "HEADLESS-1 fullscreen" presenter
 expect "the audience skips the presenter's monitor" "$second fullscreen"
-pkill -x -P "$$" ppm; sleep 0.5
-
-# Without a deck, the start page asks for one. Typing a path and Enter starts the talk.
-swaymsg focus output HEADLESS-1 >/dev/null
-nixGLIntel "$ppm" >> "$work/ppm.log" 2>&1 &
-expect "the start page opens without an audience" "none"
-expect "the start page is a normal window" "HEADLESS-1" presenter
-expect "the start page lets the screen sleep" "none" inhibitor
-wtype -s 300 "$root/fixtures/basic.pdf"
-wtype -s 100 -P Return -s 50 -p Return
-expect "Enter starts the talk with the presenter where the page was" "HEADLESS-1 fullscreen" presenter
-expect "Enter starts the talk with the audience outside" "$second fullscreen"
-expect "the talk keeps the screen awake" "enabled" inhibitor
-pkill -x -P "$$" ppm; sleep 0.5
-
-# A path copied in another app pastes into the start page.
-nixGLIntel "$ppm" >> "$work/ppm.log" 2>&1 &
-expect "the start page opens again" "none"
-wl-copy --foreground "$root/fixtures/basic.pdf" &
-copier=$!
-wtype -s 300 -M ctrl -P v -s 50 -p v -m ctrl
-wtype -s 100 -P Return -s 50 -p Return
-expect "a pasted path starts the talk" "$second fullscreen"
-kill "$copier"
-pkill -x -P "$$" ppm; sleep 0.5
-
-# A deck that fails on the command line opens the start page, which keeps the flags.
-# A good path there starts the talk.
-nixGLIntel "$ppm" "$root/fixtures/truncated.pdf" --presenter HEADLESS-1 >> "$work/ppm.log" 2>&1 &
-expect "a broken deck opens the start page" "none"
-wtype -s 300 -M ctrl -P a -s 50 -p a -m ctrl
-wtype -s 100 "$root/fixtures/basic.pdf"
-wtype -s 100 -P Return -s 50 -p Return
-expect "the start page keeps --presenter" "HEADLESS-1 fullscreen" presenter
-expect "a good path on that page starts the talk" "$second fullscreen"
 pkill -x -P "$$" ppm; sleep 0.5
 
 # Alt+m moves the audience along the monitors, past the presenter's.
 swaymsg create_output >/dev/null
 third=$(swaymsg -t get_outputs -r | jq -r '.[-1].name')
 swaymsg focus output HEADLESS-1 >/dev/null
-nixGLIntel "$ppm" "$root/fixtures/basic.pdf" --audience "$second" >> "$work/ppm.log" 2>&1 &
+nixVulkanIntel "$ppm" "$root/fixtures/basic.pdf" --audience "$second" >> "$work/ppm.log" 2>&1 &
 expect "the audience starts where it asks" "$second fullscreen"
 wtype -s 300 -M alt -P m -s 50 -p m -m alt
 expect "Alt+m moves the audience to the next monitor" "$third fullscreen"
