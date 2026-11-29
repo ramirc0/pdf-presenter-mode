@@ -781,6 +781,10 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "gpui records debug selectors only with debug assertions"
+    )]
     fn the_check_names_ignored_notes(cx: &mut TestAppContext) {
         let dir = std::env::temp_dir().join(format!("ppm-page-ignored-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -795,6 +799,10 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "gpui records debug selectors only with debug assertions"
+    )]
     fn a_click_on_a_screen_sends_the_audience_there(cx: &mut TestAppContext) {
         let mut setup = Setup::default();
         setup.choose_presenter(Spot::Window, &[], None);
@@ -806,6 +814,10 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "gpui records debug selectors only with debug assertions"
+    )]
     fn sending_the_audience_to_the_presenter_swaps_them(cx: &mut TestAppContext) {
         let (page, mut cx, _) = page(Setup::default(), cx);
         click_screen("screen eDP-1", &mut cx);
@@ -827,6 +839,10 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "gpui records debug selectors only with debug assertions"
+    )]
     fn a_choice_in_a_list_sends_the_presenter_there(cx: &mut TestAppContext) {
         let (page, mut cx, _) = page(Setup::default(), cx);
         let opener = cx.debug_bounds("presenter list").unwrap();
