@@ -629,7 +629,8 @@ fn copyable(ui: &mut egui::Ui, text: egui::RichText) -> egui::Response {
 
 /// Draws `text` as a badge in the top left corner of `rect`.
 fn tag(ui: &egui::Ui, rect: egui::Rect, text: String) {
-    let font = egui::TextStyle::Body.resolve(ui.style());
+    let mut font = egui::TextStyle::Body.resolve(ui.style());
+    font.size *= 1.4;
     let painter = ui.painter().with_clip_rect(rect);
     let galley = painter.layout_no_wrap(text, font, egui::Color32::BLACK);
     let area = egui::Rect::from_min_size(rect.min, galley.size());
