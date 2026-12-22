@@ -76,7 +76,7 @@ pub const BINDINGS: &[Binding] = &[
         keys: &[Key::Backspace],
         alt: false,
         action: Action::Backspace,
-        does: "delete a digit",
+        does: "delete a digit, or return from a hidden slide",
     },
     Binding {
         keys: &[Key::B, Key::Period],

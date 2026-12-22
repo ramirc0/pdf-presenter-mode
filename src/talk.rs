@@ -1,5 +1,6 @@
 //! The state of a running talk, free of any GUI.
 
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use crate::settings::Settings;
@@ -20,15 +21,15 @@ pub enum Action {
     Overview,
     /// Go to this slide, picked with the mouse in the overview or through a link.
     Pick(usize),
-    /// Go to the first slide.
+    /// Go to the first slide that is not hidden, or to the first of all in the overview.
     First,
-    /// Go to the last slide.
+    /// Go to the last slide that is not hidden, or to the last of all in the overview.
     Last,
     /// Start typing a slide number to go to.
     GoTo,
     /// A digit of the slide number being typed.
     Digit(u8),
-    /// Delete the last digit typed.
+    /// Delete the last digit typed, or return from a hidden slide to the one it interrupted.
     Backspace,
     /// Go to the slide number typed.
     Confirm,
@@ -82,6 +83,10 @@ pub enum Outcome {
 pub struct Talk {
     slide: usize,
     slides: usize,
+    /// The slides that only the overview, a typed number or a link reaches.
+    hidden: BTreeSet<usize>,
+    /// The last slide shown that was not hidden.
+    resume: usize,
     swapped: bool,
     blanked: bool,
     /// The slide the audience stays on, while frozen.
@@ -98,11 +103,14 @@ pub struct Talk {
 }
 
 impl Talk {
-    /// Starts a talk on the first of `slides` slides, with the presenter preferences `settings`.
-    pub fn new(slides: usize, settings: Settings) -> Self {
-        Self {
+    /// Starts a talk on the first of `slides` slides that is not in `hidden`,
+    /// with the presenter preferences `settings`.
+    pub fn new(slides: usize, hidden: BTreeSet<usize>, settings: Settings) -> Self {
+        let mut talk = Self {
             slide: 0,
             slides,
+            hidden,
+            resume: 0,
             swapped: false,
             blanked: false,
             frozen: None,
@@ -113,16 +121,30 @@ impl Talk {
             settings,
             help: false,
             quit_armed: false,
-        }
+        };
+        talk.slide = talk.first_shown();
+        talk.resume = talk.slide;
+        talk
     }
 
-    /// Carries the talk over to a reloaded deck of `slides` slides.
-    /// Positions past the new end move to the last slide.
-    pub fn reload(&mut self, slides: usize) {
+    /// Carries the talk over to a reloaded deck of `slides` slides, with `hidden` ones.
+    /// Positions past the new end move to the last slide. A position that was not hidden
+    /// moves off a hidden slide, so a reload never shows one to the audience.
+    pub fn reload(&mut self, slides: usize, hidden: BTreeSet<usize>) {
+        let was_hidden = std::mem::replace(&mut self.hidden, hidden);
         self.slides = slides;
         let last = slides.saturating_sub(1);
-        self.slide = self.slide.min(last);
-        self.frozen = self.frozen.map(|slide| slide.min(last));
+        let kept = |slide: usize| {
+            let clamped = slide.min(last);
+            if was_hidden.contains(&slide) || !self.hidden.contains(&clamped) {
+                return clamped;
+            }
+            self.shown_before(clamped).unwrap_or(self.first_shown())
+        };
+        let (slide, resume, frozen) = (kept(self.slide), kept(self.resume), self.frozen.map(kept));
+        self.slide = slide;
+        self.resume = resume;
+        self.frozen = frozen;
         self.overview = self
             .overview
             .filter(|_| slides > 0)
@@ -139,9 +161,66 @@ impl Talk {
         self.slides
     }
 
-    /// The slide after the current one, if any.
+    /// The slide a step forward from the current one shows, if any.
     pub fn next_slide(&self) -> Option<usize> {
-        (self.slide + 1 < self.slides).then_some(self.slide + 1)
+        self.after(self.slide)
+    }
+
+    /// The slide a step forward from `slide` shows, if any. From a hidden slide it is the
+    /// hidden slide right after it, and otherwise the next slide that is not hidden.
+    pub fn after(&self, slide: usize) -> Option<usize> {
+        if self.is_hidden(slide) {
+            return Some(slide + 1).filter(|&next| next < self.slides && self.is_hidden(next));
+        }
+        (slide + 1..self.slides).find(|&next| !self.is_hidden(next))
+    }
+
+    /// The slide a step back from `slide` shows, if any, by the same rule as [`Self::after`].
+    pub fn before(&self, slide: usize) -> Option<usize> {
+        if self.is_hidden(slide) {
+            return slide
+                .checked_sub(1)
+                .filter(|&previous| self.is_hidden(previous));
+        }
+        self.shown_before(slide)
+    }
+
+    /// The last slide before `slide` that is not hidden.
+    fn shown_before(&self, slide: usize) -> Option<usize> {
+        (0..slide).rev().find(|&previous| !self.is_hidden(previous))
+    }
+
+    /// The first slide that is not hidden, or the first of all in a deck of hidden slides.
+    fn first_shown(&self) -> usize {
+        (0..self.slides)
+            .find(|&slide| !self.is_hidden(slide))
+            .unwrap_or(0)
+    }
+
+    /// The last slide that is not hidden, or the last of all in a deck of hidden slides.
+    fn last_shown(&self) -> usize {
+        self.shown_before(self.slides)
+            .unwrap_or(self.slides.saturating_sub(1))
+    }
+
+    /// The number of the last slide that is not hidden, counting from 1, or 0 for an empty deck.
+    pub fn last_number(&self) -> usize {
+        (self.last_shown() + 1).min(self.slides)
+    }
+
+    /// Whether steps through the talk skip `slide`.
+    pub fn is_hidden(&self, slide: usize) -> bool {
+        self.hidden.contains(&slide)
+    }
+
+    /// Whether the current slide is a hidden one.
+    pub fn on_hidden(&self) -> bool {
+        self.is_hidden(self.slide)
+    }
+
+    /// The slide to return to from a hidden one: the last slide shown that was not hidden.
+    pub fn resume_slide(&self) -> usize {
+        self.resume
     }
 
     /// The slide the audience sees, or `None` while blanked or for an empty deck.
@@ -223,6 +302,9 @@ impl Talk {
     pub fn apply(&mut self, action: Action, now: Instant) -> Outcome {
         let before = self.slide;
         let outcome = self.change(action, now);
+        if !self.on_hidden() {
+            self.resume = self.slide;
+        }
         if self.slide != before && self.timer.unused() {
             self.timer.start(now);
         }
@@ -300,14 +382,19 @@ impl Talk {
             }
         }
         match action {
-            Action::Next | Action::Down => self.slide = (self.slide + 1).min(last),
-            Action::Previous | Action::Up => self.slide = self.slide.saturating_sub(1),
+            Action::Next | Action::Down => {
+                self.slide = self.after(self.slide).unwrap_or(self.slide);
+            }
+            Action::Previous | Action::Up => {
+                self.slide = self.before(self.slide).unwrap_or(self.slide);
+            }
             Action::Overview => self.overview = (self.slides > 0).then_some(self.slide),
             Action::Pick(slide) => self.slide = slide.min(last),
-            Action::First => self.slide = 0,
-            Action::Last => self.slide = last,
+            Action::First => self.slide = self.first_shown(),
+            Action::Last => self.slide = self.last_shown(),
             Action::GoTo => self.goto = Some(0),
-            Action::Digit(_) | Action::Backspace | Action::Confirm => {}
+            Action::Backspace => self.slide = self.resume,
+            Action::Digit(_) | Action::Confirm => {}
             Action::Swap => self.swapped = !self.swapped,
             Action::Blank => self.blanked = !self.blanked,
             Action::Freeze => {
@@ -346,7 +433,7 @@ mod tests {
 
     #[test]
     fn moving_the_audience_is_left_to_the_windows() {
-        let mut talk = Talk::new(3, Settings::default());
+        let mut talk = Talk::new(3, BTreeSet::new(), Settings::default());
         assert_eq!(
             talk.apply(Action::MoveAudience, Instant::now()),
             Outcome::MoveAudience
@@ -356,7 +443,7 @@ mod tests {
 
     #[test]
     fn navigation_stays_inside_the_deck() {
-        let mut talk = Talk::new(3, Settings::default());
+        let mut talk = Talk::new(3, BTreeSet::new(), Settings::default());
         talk.apply(Action::Previous, Instant::now());
         assert_eq!(talk.slide(), 0);
         talk.apply(Action::Next, Instant::now());
@@ -373,7 +460,7 @@ mod tests {
 
     #[test]
     fn an_empty_deck_has_no_next_slide() {
-        let mut talk = Talk::new(0, Settings::default());
+        let mut talk = Talk::new(0, BTreeSet::new(), Settings::default());
         talk.apply(Action::Next, Instant::now());
         assert_eq!(talk.slide(), 0);
         assert_eq!(talk.next_slide(), None);
@@ -381,7 +468,7 @@ mod tests {
 
     #[test]
     fn swap_toggles_and_keeps_the_slide() {
-        let mut talk = Talk::new(3, Settings::default());
+        let mut talk = Talk::new(3, BTreeSet::new(), Settings::default());
         talk.apply(Action::Next, Instant::now());
         talk.apply(Action::Swap, Instant::now());
         assert!(talk.swapped());
@@ -393,7 +480,7 @@ mod tests {
     #[test]
     fn the_first_slide_change_starts_the_timer() {
         let t0 = Instant::now();
-        let mut talk = Talk::new(3, Settings::default());
+        let mut talk = Talk::new(3, BTreeSet::new(), Settings::default());
         talk.apply(Action::Help, t0);
         assert!(talk.timer().unused());
         talk.apply(Action::Next, t0);
@@ -406,7 +493,7 @@ mod tests {
     #[test]
     fn the_overview_selects_without_moving_the_talk() {
         let now = Instant::now();
-        let mut talk = Talk::new(9, Settings::default());
+        let mut talk = Talk::new(9, BTreeSet::new(), Settings::default());
         assert_eq!(talk.overview_columns(), 3);
         talk.apply(Action::Next, now);
         talk.apply(Action::Overview, now);
@@ -425,7 +512,7 @@ mod tests {
     #[test]
     fn escape_closes_the_overview_and_a_click_jumps() {
         let now = Instant::now();
-        let mut talk = Talk::new(5, Settings::default());
+        let mut talk = Talk::new(5, BTreeSet::new(), Settings::default());
         talk.apply(Action::Overview, now);
         talk.apply(Action::Next, now);
         talk.apply(Action::Cancel, now);
@@ -437,7 +524,8 @@ mod tests {
 
     #[test]
     fn overview_columns_fit_the_deck() {
-        let columns = |slides| Talk::new(slides, Settings::default()).overview_columns();
+        let columns =
+            |slides| Talk::new(slides, BTreeSet::new(), Settings::default()).overview_columns();
         assert_eq!(
             [columns(1), columns(4), columns(5), columns(10), columns(16)],
             [1, 2, 3, 4, 4]
@@ -447,23 +535,23 @@ mod tests {
     #[test]
     fn a_reload_keeps_the_position_inside_the_new_deck() {
         let now = Instant::now();
-        let mut talk = Talk::new(9, Settings::default());
+        let mut talk = Talk::new(9, BTreeSet::new(), Settings::default());
         talk.apply(Action::Last, now);
         talk.apply(Action::Freeze, now);
         talk.apply(Action::Overview, now);
-        talk.reload(12);
+        talk.reload(12, BTreeSet::new());
         assert_eq!((talk.slide(), talk.audience_slide()), (8, Some(8)));
-        talk.reload(4);
+        talk.reload(4, BTreeSet::new());
         assert_eq!(talk.slide(), 3);
         assert_eq!(talk.audience_slide(), Some(3));
         assert_eq!(talk.overview(), Some(3));
-        talk.reload(0);
+        talk.reload(0, BTreeSet::new());
         assert_eq!((talk.slide(), talk.overview()), (0, None));
     }
 
     #[test]
     fn goto_jumps_to_the_typed_slide() {
-        let mut talk = Talk::new(12, Settings::default());
+        let mut talk = Talk::new(12, BTreeSet::new(), Settings::default());
         for action in [Action::GoTo, Action::Digit(1), Action::Digit(1)] {
             talk.apply(action, Instant::now());
         }
@@ -476,7 +564,7 @@ mod tests {
 
     #[test]
     fn goto_ignores_digits_past_the_deck() {
-        let mut talk = Talk::new(12, Settings::default());
+        let mut talk = Talk::new(12, BTreeSet::new(), Settings::default());
         for action in [Action::GoTo, Action::Digit(4), Action::Digit(5)] {
             talk.apply(action, Instant::now());
         }
@@ -489,7 +577,7 @@ mod tests {
 
     #[test]
     fn other_keys_cancel_goto() {
-        let mut talk = Talk::new(12, Settings::default());
+        let mut talk = Talk::new(12, BTreeSet::new(), Settings::default());
         for action in [Action::GoTo, Action::Digit(5), Action::Next] {
             talk.apply(action, Instant::now());
         }
@@ -502,7 +590,7 @@ mod tests {
 
     #[test]
     fn blank_hides_the_slide_from_the_audience() {
-        let mut talk = Talk::new(3, Settings::default());
+        let mut talk = Talk::new(3, BTreeSet::new(), Settings::default());
         assert_eq!(talk.audience_slide(), Some(0));
         talk.apply(Action::Blank, Instant::now());
         assert_eq!(talk.audience_slide(), None);
@@ -513,7 +601,7 @@ mod tests {
 
     #[test]
     fn freeze_holds_the_audience_until_released() {
-        let mut talk = Talk::new(3, Settings::default());
+        let mut talk = Talk::new(3, BTreeSet::new(), Settings::default());
         talk.apply(Action::Freeze, Instant::now());
         talk.apply(Action::Next, Instant::now());
         talk.apply(Action::Next, Instant::now());
@@ -525,7 +613,7 @@ mod tests {
 
     #[test]
     fn the_laser_toggles_and_stays_on_across_slides() {
-        let mut talk = Talk::new(3, Settings::default());
+        let mut talk = Talk::new(3, BTreeSet::new(), Settings::default());
         assert!(!talk.laser());
         talk.apply(Action::Laser, Instant::now());
         talk.apply(Action::Next, Instant::now());
@@ -537,12 +625,15 @@ mod tests {
 
     #[test]
     fn an_empty_deck_shows_the_audience_nothing() {
-        assert_eq!(Talk::new(0, Settings::default()).audience_slide(), None);
+        assert_eq!(
+            Talk::new(0, BTreeSet::new(), Settings::default()).audience_slide(),
+            None
+        );
     }
 
     #[test]
     fn layout_toggles_and_notes_resize() {
-        let mut talk = Talk::new(3, Settings::default());
+        let mut talk = Talk::new(3, BTreeSet::new(), Settings::default());
         talk.apply(Action::Layout, Instant::now());
         assert_eq!(talk.settings().layout, crate::settings::Layout::NotesFirst);
         let scale = talk.settings().notes_scale;
@@ -554,7 +645,7 @@ mod tests {
 
     #[test]
     fn the_hint_toggles_and_escape_closes_it() {
-        let mut talk = Talk::new(3, Settings::default());
+        let mut talk = Talk::new(3, BTreeSet::new(), Settings::default());
         talk.apply(Action::Help, Instant::now());
         assert!(talk.help());
         talk.apply(Action::Help, Instant::now());
@@ -566,12 +657,111 @@ mod tests {
 
     #[test]
     fn quit_needs_two_requests_in_a_row() {
-        let mut talk = Talk::new(3, Settings::default());
+        let mut talk = Talk::new(3, BTreeSet::new(), Settings::default());
         assert_eq!(talk.apply(Action::Quit, Instant::now()), Outcome::Continue);
         assert!(talk.quit_armed());
         assert_eq!(talk.apply(Action::Next, Instant::now()), Outcome::Continue);
         assert!(!talk.quit_armed());
         assert_eq!(talk.apply(Action::Quit, Instant::now()), Outcome::Continue);
         assert_eq!(talk.apply(Action::Quit, Instant::now()), Outcome::Quit);
+    }
+
+    /// A talk on `slides` slides with the pages `hidden` hidden, after `actions`.
+    fn talk_hiding<const N: usize>(slides: usize, hidden: [usize; N], actions: &[Action]) -> Talk {
+        let mut talk = Talk::new(slides, BTreeSet::from(hidden), Settings::default());
+        for &action in actions {
+            talk.apply(action, Instant::now());
+        }
+        talk
+    }
+
+    #[test]
+    fn navigation_skips_hidden_slides() {
+        let mut talk = talk_hiding(6, [0, 2, 5], &[]);
+        assert_eq!(talk.slide(), 1);
+        assert_eq!(talk.next_slide(), Some(3));
+        talk.apply(Action::Next, Instant::now());
+        assert_eq!(talk.slide(), 3);
+        talk.apply(Action::Previous, Instant::now());
+        talk.apply(Action::Previous, Instant::now());
+        assert_eq!(talk.slide(), 1);
+        talk.apply(Action::Last, Instant::now());
+        assert_eq!((talk.slide(), talk.next_slide()), (4, None));
+        talk.apply(Action::Next, Instant::now());
+        assert_eq!(talk.slide(), 4);
+        talk.apply(Action::First, Instant::now());
+        assert_eq!(talk.slide(), 1);
+    }
+
+    #[test]
+    fn goto_and_the_overview_reach_hidden_slides() {
+        let goto = [Action::GoTo, Action::Digit(4), Action::Confirm];
+        let talk = talk_hiding(4, [3], &goto);
+        assert_eq!((talk.slide(), talk.audience_slide()), (3, Some(3)));
+        assert!(talk.on_hidden());
+        let talk = talk_hiding(4, [3], &[Action::Overview, Action::Last, Action::Confirm]);
+        assert_eq!(talk.slide(), 3);
+    }
+
+    #[test]
+    fn steps_on_hidden_slides_stay_on_them() {
+        let mut talk = talk_hiding(6, [2, 3], &[Action::Pick(2)]);
+        talk.apply(Action::Previous, Instant::now());
+        assert_eq!((talk.slide(), talk.next_slide()), (2, Some(3)));
+        talk.apply(Action::Next, Instant::now());
+        talk.apply(Action::Next, Instant::now());
+        assert_eq!((talk.slide(), talk.next_slide()), (3, None));
+    }
+
+    #[test]
+    fn backspace_returns_to_the_slide_left_for_hidden_ones() {
+        let mut talk = talk_hiding(
+            6,
+            [4, 5],
+            &[Action::Next, Action::Pick(4), Action::Next, Action::Pick(4)],
+        );
+        assert_eq!(talk.resume_slide(), 1);
+        talk.apply(Action::Backspace, Instant::now());
+        assert_eq!((talk.slide(), talk.on_hidden()), (1, false));
+        talk.apply(Action::Backspace, Instant::now());
+        assert_eq!(talk.slide(), 1);
+    }
+
+    #[test]
+    fn backspace_still_edits_the_typed_number_on_a_hidden_slide() {
+        let talk = talk_hiding(
+            4,
+            [3],
+            &[
+                Action::Pick(3),
+                Action::GoTo,
+                Action::Digit(2),
+                Action::Backspace,
+            ],
+        );
+        assert_eq!((talk.slide(), talk.goto()), (3, Some(0)));
+    }
+
+    #[test]
+    fn the_total_leaves_out_hidden_slides_at_the_end() {
+        assert_eq!(talk_hiding(6, [4, 5], &[]).last_number(), 4);
+        assert_eq!(talk_hiding(6, [], &[]).last_number(), 6);
+        assert_eq!(talk_hiding(0, [], &[]).last_number(), 0);
+    }
+
+    #[test]
+    fn a_reload_never_moves_the_talk_onto_a_hidden_slide() {
+        let mut talk = talk_hiding(9, [8], &[Action::Last, Action::Freeze]);
+        talk.reload(6, BTreeSet::from([4, 5]));
+        assert_eq!((talk.slide(), talk.audience_slide()), (3, Some(3)));
+        let mut talk = talk_hiding(6, [4, 5], &[Action::Next, Action::Pick(5)]);
+        talk.reload(6, BTreeSet::from([4, 5]));
+        assert_eq!((talk.slide(), talk.resume_slide()), (5, 1));
+    }
+
+    #[test]
+    fn a_deck_of_hidden_slides_still_shows() {
+        let talk = talk_hiding(2, [0, 1], &[Action::Next]);
+        assert_eq!((talk.slide(), talk.last_number()), (1, 2));
     }
 }

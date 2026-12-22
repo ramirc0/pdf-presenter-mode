@@ -1,6 +1,6 @@
 //! Speaker notes in pdfpc format 2, the JSON that pdfpc and the Typst notes snippet write.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Context;
 use serde::Deserialize;
@@ -12,6 +12,8 @@ use crate::timer::{Goal, Schedule};
 pub struct Notes {
     /// Note text by page index, counting from 0.
     pages: BTreeMap<usize, String>,
+    /// The pages to skip unless asked for, counting from 0, from pdfpc's `hidden`.
+    pub hidden: BTreeSet<usize>,
     /// Whether to show the notes as plain text instead of Markdown, from pdfpc's `disableMarkdown`.
     pub plain_text: bool,
     /// The countdown, from pdfpc's `duration` or `endTime`, and `lastMinutes`.
@@ -35,6 +37,8 @@ struct File {
 #[derive(Deserialize)]
 struct Page {
     idx: usize,
+    #[serde(default)]
+    hidden: bool,
     #[serde(default)]
     note: String,
 }
@@ -67,6 +71,12 @@ impl Notes {
                 .last_minutes
                 .unwrap_or(Schedule::default().last_minutes),
         };
+        let hidden = file
+            .pages
+            .iter()
+            .filter(|page| page.hidden)
+            .map(|page| page.idx)
+            .collect();
         let mut pages: BTreeMap<usize, String> = BTreeMap::new();
         for page in file.pages.into_iter().filter(|page| !page.note.is_empty()) {
             pages
@@ -79,6 +89,7 @@ impl Notes {
         }
         Ok(Self {
             pages,
+            hidden,
             plain_text: file.disable_markdown,
             schedule,
         })
@@ -125,6 +136,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(notes.on_page(0), Some("Kept."));
+    }
+
+    #[test]
+    fn reads_hidden_pages_with_or_without_a_note() {
+        let notes = Notes::from_pdfpc(
+            br#"{"pages": [{"idx": 0, "note": "Shown."}, {"idx": 1, "hidden": false},
+                {"idx": 2, "hidden": true, "note": "Backup."}, {"idx": 3, "hidden": true, "note": ""}]}"#,
+        )
+        .unwrap();
+        assert_eq!(notes.hidden, BTreeSet::from([2, 3]));
+        assert_eq!(notes.on_page(2), Some("Backup."));
     }
 
     #[test]

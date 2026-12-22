@@ -5,6 +5,12 @@ It follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and ppm use
 
 ## [Unreleased]
 
+### Added
+
+- Hidden backup slides, from `"hidden": true` on a page in the pdfpc notes file.
+  - Next, previous, Home and End skip them. The overview, `g` and links reach them.
+  - Backspace returns to the slide the hidden one interrupted.
+
 ## [0.1.1] - 2026-11-13
 
 ### Fixed

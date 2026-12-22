@@ -93,7 +93,7 @@ impl Stage {
         ctx: egui::Context,
         repaint: Repaint,
     ) -> Self {
-        let talk = Talk::new(deck.pages.len(), settings);
+        let talk = Talk::new(deck.pages.len(), deck.notes.hidden.clone(), settings);
         Self {
             pages: deck.pages,
             links: deck.links,
@@ -183,13 +183,14 @@ impl Stage {
         }
         if let Some(deck) = newest {
             self.loaded_at = jiff::Zoned::now().time();
-            self.talk.reload(deck.pages.len());
             self.pages = deck.pages;
             self.links = deck.links;
             // A typo in the notes file must not wipe the notes mid-talk.
             if deck.ignored_notes.is_none() {
                 self.notes = deck.notes;
             }
+            self.talk
+                .reload(self.pages.len(), self.notes.hidden.clone());
             self.ignored_notes = deck.ignored_notes;
             // The ink marks spots on the old pages, which may have moved.
             self.ink.clear();
@@ -215,7 +216,7 @@ impl Stage {
             View::Presenter => self.draw_presenter(ui, window, audience, missing),
         }
         let wanted = plan(
-            self.pages.len(),
+            &self.talk,
             self.shown.iter().flatten(),
             self.thumbnails.iter().flatten(),
         );
@@ -291,6 +292,9 @@ impl Stage {
             let id = ui.scope_id().with(("thumbnail", page));
             if ui.interact(placed.rect, id, egui::Sense::click()).clicked() {
                 picked = Some(page);
+            }
+            if self.talk.is_hidden(page) {
+                tag(ui, placed.rect, format!(" hidden {} ", page + 1));
             }
             let stroke = if page == selected {
                 egui::Stroke::new(3.0, ui.visuals().warn_fg_color)
@@ -558,11 +562,12 @@ impl Stage {
                 };
                 ui.colored_label(color, format!("left {}", clock_face(left)));
             }
-            ui.label(format!(
-                "slide {} / {}",
-                self.talk.slide() + 1,
-                self.talk.slides()
-            ));
+            let number = self.talk.slide() + 1;
+            ui.label(if self.talk.on_hidden() {
+                format!("slide {number}")
+            } else {
+                format!("slide {number} / {}", self.talk.last_number())
+            });
             if let Some(monitor) = audience {
                 ui.label(format!("audience {monitor}"));
             }
@@ -582,6 +587,13 @@ impl Stage {
                         .background_color(ui.visuals().warn_fg_color),
                 );
             };
+            if self.talk.on_hidden() {
+                badge(ui, " HIDDEN ");
+                ui.label(format!(
+                    "Backspace returns to slide {}",
+                    self.talk.resume_slide() + 1
+                ));
+            }
             if self.talk.blanked() {
                 badge(ui, " BLANK ");
             }
@@ -613,6 +625,16 @@ fn copyable(ui: &mut egui::Ui, text: egui::RichText) -> egui::Response {
         .sense(egui::Sense::click());
     ui.add(label)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Draws `text` as a badge in the top left corner of `rect`.
+fn tag(ui: &egui::Ui, rect: egui::Rect, text: String) {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let painter = ui.painter().with_clip_rect(rect);
+    let galley = painter.layout_no_wrap(text, font, egui::Color32::BLACK);
+    let area = egui::Rect::from_min_size(rect.min, galley.size());
+    painter.rect_filled(area, 0.0, ui.visuals().warn_fg_color);
+    painter.galley(rect.min, galley, egui::Color32::BLACK);
 }
 
 /// How long a notice shows at the end of the status bar.
@@ -724,31 +746,36 @@ fn view_of(window: Window, swapped: bool) -> View {
 }
 
 /// The renders the windows need, most urgent first: everything on screen, then for each
-/// page on screen the page after it and the page before it at the same size, then the
-/// overview thumbnails. A step either way thus finds its renders ready. The previous and
-/// next slides wait at the audience and current sizes, and the current slide and the one
-/// after the next at the next-slide panel's size.
+/// page on screen the pages a step forward and a step back show, at the same size, then the
+/// slide to return to from a hidden one, then the overview thumbnails. A step either way
+/// thus finds its renders ready. The previous and next slides wait at the audience and
+/// current sizes, and the current slide and the one after the next at the next-slide
+/// panel's size.
 fn plan<'a>(
-    pages: usize,
+    talk: &Talk,
     shown: impl Iterator<Item = &'a Target> + Clone,
     thumbnails: impl Iterator<Item = &'a Target>,
 ) -> Vec<Target> {
-    let after = shown.clone().map(|target| Target {
-        page: target.page + 1,
-        ..*target
-    });
-    let before = shown.clone().filter_map(|target| {
-        let page = target.page.checked_sub(1)?;
-        Some(Target { page, ..*target })
-    });
+    let turned = |target: &Target, page: Option<usize>| page.map(|page| Target { page, ..*target });
+    let after = shown
+        .clone()
+        .filter_map(|target| turned(target, talk.after(target.page)));
+    let before = shown
+        .clone()
+        .filter_map(|target| turned(target, talk.before(target.page)));
+    let resume = shown
+        .clone()
+        .filter(|target| talk.on_hidden() && target.page == talk.slide())
+        .filter_map(|target| turned(target, Some(talk.resume_slide())));
     let mut wanted: Vec<Target> = Vec::new();
     for target in shown
         .copied()
         .chain(after)
         .chain(before)
+        .chain(resume)
         .chain(thumbnails.copied())
     {
-        if target.page < pages && !wanted.contains(&target) {
+        if target.page < talk.slides() && !wanted.contains(&target) {
             wanted.push(target);
         }
     }
@@ -800,6 +827,18 @@ mod tests {
             ctx.clone(),
             Arc::new(|| {}),
         )
+    }
+
+    /// A talk on `slides` slides with the pages `hidden` hidden.
+    fn talk_hiding<const N: usize>(slides: usize, hidden: [usize; N]) -> Talk {
+        Talk::new(slides, hidden.into(), Settings::default())
+    }
+
+    /// The fixture deck with its last page hidden.
+    fn deck_with_a_backup() -> Deck {
+        let mut deck = fixture_deck();
+        deck.notes.hidden.insert(deck.pages.len() - 1);
+        deck
     }
 
     /// A click with the left button at `pos`.
@@ -1094,6 +1133,29 @@ mod tests {
     }
 
     #[test]
+    fn hidden_slides_are_tagged_in_the_overview_and_the_status_bar() {
+        let ctx = egui::Context::default();
+        let mut stage = fixture_stage(&ctx);
+        let (reload, reloads) = std::sync::mpsc::channel();
+        stage.reloads = reloads;
+        reload.send(Ok(deck_with_a_backup())).unwrap();
+        let last = stage.pages.len();
+        let says = |stage: &mut Stage, want: &str| {
+            texts(&shapes(&ctx, stage, Window::Main, Vec::new()))
+                .iter()
+                .any(|text| text == want)
+        };
+        assert!(says(&mut stage, &format!("slide 1 / {}", last - 1)));
+        assert!(!says(&mut stage, " HIDDEN "));
+        stage.talk.apply(Action::Overview, Instant::now());
+        assert!(says(&mut stage, &format!(" hidden {last} ")));
+        stage.talk.apply(Action::Pick(last - 1), Instant::now());
+        assert!(says(&mut stage, " HIDDEN "));
+        assert!(says(&mut stage, &format!("slide {last}")));
+        assert!(says(&mut stage, "Backspace returns to slide 1"));
+    }
+
+    #[test]
     fn a_reload_with_broken_notes_keeps_the_notes_it_had() {
         let ctx = egui::Context::default();
         let mut stage = fixture_stage(&ctx);
@@ -1205,7 +1267,7 @@ mod tests {
     #[test]
     fn on_screen_pages_come_before_their_neighbors() {
         let shown = [at(0, 1920), at(0, 640), at(1, 400)];
-        let wanted = plan(3, shown.iter(), [].iter());
+        let wanted = plan(&talk_hiding(3, []), shown.iter(), [].iter());
         let summary: Vec<_> = wanted.iter().map(|t| (t.page, t.width)).collect();
         assert_eq!(
             summary,
@@ -1222,33 +1284,53 @@ mod tests {
     }
 
     #[test]
+    fn renders_ahead_follow_the_talk_past_hidden_slides() {
+        let mut talk = talk_hiding(5, [1, 3, 4]);
+        assert_eq!(
+            plan(&talk, [at(0, 1920)].iter(), [].iter()),
+            [at(0, 1920), at(2, 1920)]
+        );
+        talk.apply(Action::Pick(3), Instant::now());
+        assert_eq!(
+            plan(&talk, [at(3, 1920)].iter(), [].iter()),
+            [at(3, 1920), at(4, 1920), at(0, 1920)]
+        );
+    }
+
+    #[test]
     fn the_last_page_has_nothing_after_it() {
         let shown = [at(1, 1920)];
-        assert_eq!(plan(2, shown.iter(), [].iter()), [at(1, 1920), at(0, 1920)]);
+        assert_eq!(
+            plan(&talk_hiding(2, []), shown.iter(), [].iter()),
+            [at(1, 1920), at(0, 1920)]
+        );
     }
 
     #[test]
     fn the_first_page_has_nothing_before_it() {
         let shown = [at(0, 1920)];
-        assert_eq!(plan(2, shown.iter(), [].iter()), [at(0, 1920), at(1, 1920)]);
+        assert_eq!(
+            plan(&talk_hiding(2, []), shown.iter(), [].iter()),
+            [at(0, 1920), at(1, 1920)]
+        );
     }
 
     #[test]
     fn same_sized_windows_share_renders() {
         let shown = [at(0, 800), at(0, 800)];
-        assert_eq!(plan(2, shown.iter(), [].iter()).len(), 2);
+        assert_eq!(plan(&talk_hiding(2, []), shown.iter(), [].iter()).len(), 2);
     }
 
     #[test]
     fn nothing_on_screen_needs_nothing() {
-        assert!(plan(3, [].iter(), [].iter()).is_empty());
+        assert!(plan(&talk_hiding(3, []), [].iter(), [].iter()).is_empty());
     }
 
     #[test]
     fn thumbnails_come_last() {
         let shown = [at(1, 1920)];
         let thumbnails = [at(0, 160), at(1, 160), at(2, 160)];
-        let wanted = plan(3, shown.iter(), thumbnails.iter());
+        let wanted = plan(&talk_hiding(3, []), shown.iter(), thumbnails.iter());
         assert_eq!(wanted[..3], [at(1, 1920), at(2, 1920), at(0, 1920)]);
         assert_eq!(wanted[3..], thumbnails);
     }
@@ -1260,7 +1342,7 @@ mod tests {
             shapes(ctx, stage, Window::Main, Vec::new());
             shapes(ctx, stage, Window::Projector, Vec::new());
             let wanted = plan(
-                stage.pages.len(),
+                &stage.talk,
                 stage.shown.iter().flatten(),
                 stage.thumbnails.iter().flatten(),
             );

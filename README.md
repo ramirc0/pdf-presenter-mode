@@ -93,9 +93,10 @@ Keys without a modifier:
 | Right, Space, PageDown, `l` | next slide |
 | Left, PageUp, `h` | previous slide |
 | Down, `j` / Up, `k` | next or previous slide, or a row down or up in the overview |
-| Home, End | first or last slide |
+| Home, End | first or last slide, past hidden ones |
 | `g`, a number, Enter | go to that slide |
 | Tab | overview of all slides |
+| Backspace | return from a hidden slide to the slide it interrupted |
 | `b`, `.` | blank the audience |
 | `f` | toggle fullscreen |
 | `?` | show the shortcuts |
@@ -124,6 +125,13 @@ Tab opens the overview, and `?` shows every shortcut:
 ![The overview: every slide in a grid, with the selected one outlined](docs/overview.png)
 
 ![The shortcut hint over the presenter view](docs/shortcuts.png)
+
+A page marked `"hidden": true` in the notes file is a backup slide, for questions after the talk.
+Next, previous, Home and End skip it. The overview tags it with its number.
+Open it from the overview, with `g` and its number, or through a link. The audience sees it at once.
+There, next and previous step through the hidden pages beside it, and stop at the last one.
+Backspace returns to the slide you left.
+Put hidden slides after the last visible one, so the slide count in the status bar leaves them out.
 
 With the laser on, the status bar shows LASER.
 Point at the presenter's current slide, and a red dot appears at the same spot on both views.
