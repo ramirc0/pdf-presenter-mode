@@ -5,6 +5,8 @@ It follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and ppm use
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
 ### Added
 
 - Hidden backup slides, from `"hidden": true` on a page in the pdfpc notes file.
@@ -72,6 +74,7 @@ It follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and ppm use
   - A Nix flake builds ppm, with a desktop entry and a pixel `p` icon.
   - `ppm --install-desktop-entry` writes both for Cargo installs.
 
-[unreleased]: https://github.com/ramirc0/pdf-presenter-mode/compare/v0.1.1...HEAD
+[unreleased]: https://github.com/ramirc0/pdf-presenter-mode/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/ramirc0/pdf-presenter-mode/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/ramirc0/pdf-presenter-mode/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/ramirc0/pdf-presenter-mode/tree/v0.1.0
